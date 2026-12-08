@@ -1,6 +1,6 @@
 [package]
 name = "twir-desktop"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Native GPUI desktop companion for Twir: Song Requests player, settings, and cross-platform Discord Rich Presence"
