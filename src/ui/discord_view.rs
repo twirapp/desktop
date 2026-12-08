@@ -11,7 +11,7 @@ use super::components::{
     BadgeTone, BtnVariant, action_btn, action_btn_sm, beta_input, lucide, pill_badge,
     section_panel, segment_btn, segmented_track, toggle_switch,
 };
-use super::theme::{self, RADIUS_SM};
+use super::theme::{self, RADIUS_MD, RADIUS_SM};
 use super::{NavTab, TwirDesktopApp};
 
 impl TwirDesktopApp {
@@ -508,15 +508,34 @@ impl TwirDesktopApp {
                                                             this.clear_youtube_cookies(cx);
                                                         }),
                                                     )
-                                                })),
+                                                }))
+                                                .child(action_btn_sm(
+                                                    "toggle-yt-cookies-help-btn",
+                                                    BtnVariant::Ghost,
+                                                    Some(if self.cookies_help_open {
+                                                        "chevron-up"
+                                                    } else {
+                                                        "chevron-down"
+                                                    }),
+                                                    "How to get cookies?",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.cookies_help_open =
+                                                            !this.cookies_help_open;
+                                                        cx.notify();
+                                                    }),
+                                                )),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(theme::ink_muted())
                                                 .child(
-                                                    "Pick a browser above (Firefox works while open), or copy Netscape cookies.txt / a YouTube Cookie header and click Paste.",
+                                                    "Cookies stay local on your PC (private 0600 file, never uploaded) and are passed only to local yt-dlp.",
                                                 ),
+                                        )
+                                        .children(
+                                            self.cookies_help_open
+                                                .then(|| render_youtube_cookies_guide(cx)),
                                         ),
                                 )
                                 .child(
@@ -589,6 +608,118 @@ impl TwirDesktopApp {
                     ),
             )
     }
+}
+
+fn render_youtube_cookies_guide(cx: &mut Context<TwirDesktopApp>) -> Div {
+    let step = |num: &'static str, title: &'static str, body: &'static str| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(RADIUS_SM)
+                            .bg(theme::bg_elevated())
+                            .font_family(theme::mono_font())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_primary())
+                            .child(num),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_primary())
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .pl_6()
+                    .text_xs()
+                    .text_color(theme::ink_secondary())
+                    .child(body),
+            )
+    };
+
+    div()
+        .w_full()
+        .p_3()
+        .rounded(RADIUS_MD)
+        .bg(theme::bg_muted())
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(step(
+            "1",
+            "From Browser (easiest, 1 click)",
+            "Make sure you are signed in to youtube.com in your browser, then select it above. On Windows, Chrome/Edge/Brave lock their cookie database while running — Firefox works while open, or use Option 2/3 below.",
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(step(
+                    "2",
+                    "Browser Extension — cookies.txt (best for Chrome / Edge / Brave)",
+                    "Install \"Get cookies.txt LOCALLY\", open youtube.com while signed in, click the extension -> Copy (or Export & copy file contents), then click \"Paste cookies from Clipboard\" above.",
+                ))
+                .child(
+                    div()
+                        .pl_6()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(action_btn_sm(
+                            "cookies-ext-chrome",
+                            BtnVariant::Secondary,
+                            Some("external-link"),
+                            "Chrome / Edge / Brave Extension",
+                            cx.listener(|_, _, _, _| {
+                                let _ = open::that(
+                                    "https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc",
+                                );
+                            }),
+                        ))
+                        .child(action_btn_sm(
+                            "cookies-ext-firefox",
+                            BtnVariant::Secondary,
+                            Some("external-link"),
+                            "Firefox Add-on",
+                            cx.listener(|_, _, _, _| {
+                                let _ = open::that(
+                                    "https://addons.mozilla.org/en-US/firefox/addon/get-cookies-txt-locally/",
+                                );
+                            }),
+                        )),
+                ),
+        )
+        .child(step(
+            "3",
+            "No Extension — DevTools Cookie Header",
+            "Open youtube.com -> press F12 -> Network tab -> reload (F5) -> click the first www.youtube.com request -> Headers -> Request Headers -> copy the \"Cookie:\" value -> click \"Paste cookies from Clipboard\" above. Twir Desktop converts it automatically.",
+        ))
+        .child(
+            div()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme::border_hairline())
+                .text_xs()
+                .text_color(theme::ink_muted())
+                .child(
+                    "Tip: For longest-lived cookies, export from a fresh Private/Incognito window signed in to YouTube, then close that window without signing out.",
+                ),
+        )
 }
 
 fn overlay_url_row(

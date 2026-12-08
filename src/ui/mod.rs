@@ -214,6 +214,7 @@ pub struct TwirDesktopApp {
     pub(crate) discord_status: DiscordRpcStatus,
     pub(crate) update_status: UpdateStatus,
     pub(crate) ytdlp_installing: bool,
+    pub(crate) cookies_help_open: bool,
 
     pub(crate) banner_info: Option<String>,
     pub(crate) banner_error: Option<String>,
@@ -627,6 +628,7 @@ impl TwirDesktopApp {
             discord_status,
             update_status: UpdateStatus::Idle,
             ytdlp_installing: false,
+            cookies_help_open: false,
             banner_info: None,
             banner_error: None,
             last_synced_video_id: None,
