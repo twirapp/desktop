@@ -4757,8 +4757,8 @@ pub(crate) fn format_duration(secs: i64) -> String {
 fn extract_platform_hwnd(_window: &Window) -> Option<*mut std::ffi::c_void> {
     #[cfg(target_os = "windows")]
     {
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-        if let Ok(handle) = _window.window_handle()
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = HasWindowHandle::window_handle(_window)
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
             return Some(win32.hwnd.get() as *mut std::ffi::c_void);
