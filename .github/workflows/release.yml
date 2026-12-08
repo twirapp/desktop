@@ -31,6 +31,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.version.outputs.sha }}
+      prev_tag: ${{ steps.version.outputs.prev_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,6 +66,41 @@ jobs:
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Generate release changelog with git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: >-
+            --strip header
+            --tag ${{ steps.version.outputs.tag }}
+            --output release-changelog.md
+            ${{ steps.version.outputs.prev_tag != '' && format('{0}..{1}', steps.version.outputs.prev_tag, steps.version.outputs.tag) || steps.version.outputs.tag }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Ensure changelog is non-empty
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+        run: |
+          if [ ! -s release-changelog.md ]; then
+            printf '## What'\''s Changed in %s\n\n### ⚙️ Miscellaneous Tasks\n\n- Maintenance and stability improvements.\n' "$RELEASE_TAG" > release-changelog.md
+          fi
+          if [ -n "$PREV_TAG" ]; then
+            printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PREV_TAG" "$RELEASE_TAG" >> release-changelog.md
+          fi
+          cat release-changelog.md
+
+      - name: Upload generated changelog artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-changelog
+          path: release-changelog.md
+          if-no-files-found: error
+          retention-days: 7
 
   build:
     name: Build & Package (${{ matrix.os_label }})
@@ -206,6 +242,12 @@ jobs:
             echo "No published $RUNTIME feed yet; creating initial full release."
           fi
 
+      - name: Download generated changelog
+        uses: actions/download-artifact@v4
+        with:
+          name: release-changelog
+          path: .
+
       - name: Package installer and update feed with Velopack
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -214,7 +256,11 @@ jobs:
           EXE_NAME: ${{ matrix.exe_name }}
           PACK_DIR: ${{ matrix.pack_dir }}
         run: |
-          printf 'Twir Desktop %s\n\nSee GitHub Releases for full changelog.\n' "$RELEASE_VERSION" > release-notes.md
+          if [ -s release-changelog.md ]; then
+            cp release-changelog.md release-notes.md
+          else
+            printf 'Twir Desktop %s\n\nSee GitHub Releases for full changelog.\n' "$RELEASE_VERSION" > release-notes.md
+          fi
           vpk pack \
             --packId TwirDesktop \
             --packVersion "$RELEASE_VERSION" \
@@ -263,6 +309,12 @@ jobs:
           pattern: desktop-*
           path: release-assets
 
+      - name: Download generated changelog
+        uses: actions/download-artifact@v4
+        with:
+          name: release-changelog
+          path: .
+
       - name: Assemble and verify all release assets and feeds
         run: bash .github/scripts/assemble-release-assets.sh release-assets final-assets "$RELEASE_VERSION"
 
@@ -286,11 +338,12 @@ jobs:
               printf '\nNative GPUI desktop companion for [Twir](https://twir.app) (Windows x64, macOS Apple Silicon, Linux x64).\n\n'
               printf 'Source: `%s`\n\n' "$RELEASE_SHA"
               printf 'Unsigned macOS builds are not notarized; unsigned Windows builds may show SmartScreen warnings.\n\n'
-              printf 'Use the installer for your platform. `SHA256SUMS` covers every attached package and update feed.\n'
+              printf 'Use the installer for your platform. `SHA256SUMS` covers every attached package and update feed.\n\n'
+              cat release-changelog.md
             } > "$RUNNER_TEMP/release-notes.md"
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --target "$RELEASE_SHA" --draft --title "Twir Desktop $RELEASE_TAG" \
-              --generate-notes --notes-file "$RUNNER_TEMP/release-notes.md"
+              --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
 
       - name: Upload all platform assets and publish release

@@ -58,7 +58,7 @@ use crate::twir_api::{
     PlaybackLease, PlaybackOutput, PlaybackState, QueueItem, SongRequestMode, SongRequestsSettings,
     TwirClient,
 };
-use crate::updater::{self, APP_VERSION, ReleaseNotesEntry, UpdateStatus};
+use crate::updater::{self, APP_VERSION, ReleaseNoteKind, ReleaseNotesEntry, UpdateStatus};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const UI_TICK_IDLE: Duration = Duration::from_millis(250);
@@ -4618,43 +4618,98 @@ impl TwirDesktopApp {
             let mut list = div().flex().flex_col().gap_4();
             for entry in &self.whats_new_entries {
                 let open_url = entry.html_url.clone();
-                let mut lines_col = div().flex().flex_col().gap_1();
-                for line in entry.notes.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                let mut sections_col = div().flex().flex_col().gap_3();
+                for section in &entry.sections {
+                    let (icon_color, badge_bg, badge_fg) = match section.kind {
+                        ReleaseNoteKind::New => (
+                            rgb(0x86efac).into(),
+                            Hsla::from(rgb(0x22c55e)).opacity(0.16),
+                            rgb(0x86efac).into(),
+                        ),
+                        ReleaseNoteKind::Improved => (
+                            rgb(0x93c5fd).into(),
+                            Hsla::from(rgb(0x3b82f6)).opacity(0.16),
+                            rgb(0x93c5fd).into(),
+                        ),
+                        ReleaseNoteKind::Fixed => (
+                            rgb(0xfcd34d).into(),
+                            Hsla::from(rgb(0xf59e0b)).opacity(0.16),
+                            rgb(0xfcd34d).into(),
+                        ),
+                        ReleaseNoteKind::Removed => (
+                            rgb(0xfca5a5).into(),
+                            Hsla::from(rgb(0xef4444)).opacity(0.16),
+                            rgb(0xfca5a5).into(),
+                        ),
+                        ReleaseNoteKind::Docs => (
+                            rgb(0xc4b5fd).into(),
+                            Hsla::from(rgb(0xa78bfa)).opacity(0.16),
+                            rgb(0xc4b5fd).into(),
+                        ),
+                        ReleaseNoteKind::Other => (
+                            theme::ink_muted(),
+                            theme::bg_elevated(),
+                            theme::ink_secondary(),
+                        ),
+                    };
+
+                    let mut items_col = div().flex().flex_col().gap_1p5();
+                    for item in &section.items {
+                        items_col = items_col.child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(theme::bg_canvas())
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .children(item.scope.as_ref().map(|scope| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(theme::RADIUS_SM)
+                                        .bg(badge_bg)
+                                        .font_family(theme::mono_font())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(badge_fg)
+                                        .child(scope.clone())
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme::ink_primary())
+                                        .child(item.summary.clone()),
+                                ),
+                        );
                     }
-                    if let Some(heading) = trimmed.strip_prefix("### ") {
-                        lines_col = lines_col.child(
-                            div()
-                                .pt_1p5()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::ink_primary())
-                                .child(heading.to_owned()),
-                        );
-                    } else if let Some(heading) = trimmed.strip_prefix("## ") {
-                        lines_col = lines_col.child(
-                            div()
-                                .pt_1p5()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::ink_primary())
-                                .child(heading.to_owned()),
-                        );
-                    } else {
-                        let cleaned = trimmed
-                            .strip_prefix("* ")
-                            .or_else(|| trimmed.strip_prefix("- "))
-                            .map(|item| format!("• {}", item.replace("**", "")))
-                            .unwrap_or_else(|| trimmed.replace("**", ""));
-                        lines_col = lines_col.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::ink_secondary())
-                                .child(cleaned),
-                        );
-                    }
+
+                    sections_col = sections_col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(lucide(section.kind.icon(), 13., icon_color))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(icon_color)
+                                            .child(section.kind.label().to_ascii_uppercase()),
+                                    ),
+                            )
+                            .child(items_col),
+                    );
                 }
 
                 list = list.child(
@@ -4665,7 +4720,7 @@ impl TwirDesktopApp {
                         .bg(theme::bg_muted())
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
@@ -4716,7 +4771,7 @@ impl TwirDesktopApp {
                                         )),
                                 ),
                         )
-                        .child(lines_col),
+                        .child(sections_col),
                 );
             }
             list.into_any_element()
