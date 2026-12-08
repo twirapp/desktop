@@ -30,6 +30,8 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::ducking::DuckingState;
+
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 2;
 /// Stereo f32 samples per buffered chunk (2048 stereo frames ≈ 42.6 ms).
@@ -248,6 +250,7 @@ struct BufferedPcmSource {
     sample_rate: u32,
     channels: u16,
     clock: Arc<PlaybackClock>,
+    ducking: Arc<DuckingState>,
     frame_sample_counter: u16,
 }
 
@@ -257,6 +260,7 @@ impl BufferedPcmSource {
         sample_rate: u32,
         channels: u16,
         clock: Arc<PlaybackClock>,
+        ducking: Arc<DuckingState>,
     ) -> Self {
         Self {
             rx,
@@ -265,6 +269,7 @@ impl BufferedPcmSource {
             sample_rate,
             channels,
             clock,
+            ducking,
             frame_sample_counter: 0,
         }
     }
@@ -288,7 +293,7 @@ impl Iterator for BufferedPcmSource {
                 Err(std_mpsc::TryRecvError::Disconnected) => return None,
             }
         }
-        let sample = self.current[self.index];
+        let sample = self.current[self.index] * self.ducking.gain();
         self.index += 1;
         self.frame_sample_counter += 1;
         if self.frame_sample_counter >= self.channels {
@@ -347,6 +352,7 @@ enum ControlCmd {
     SetVolume(u8),
     Seek(f64),
     SetVideoEnabled(bool),
+    SetNormalize(bool),
     SetOutputDevice(Option<String>),
     SetYtdlpOverride(String),
     SetCookiesBrowser(String),
@@ -371,8 +377,10 @@ impl NativeAudioPlayer {
         bin_dir: PathBuf,
         cache_dir: PathBuf,
         cookies_file: PathBuf,
+        ducking: Arc<DuckingState>,
         initial_volume: u8,
         initial_video_enabled: bool,
+        initial_normalize: bool,
         initial_output_device: Option<String>,
         initial_ytdlp_override: String,
         initial_cookies_browser: String,
@@ -406,6 +414,7 @@ impl NativeAudioPlayer {
                     audio_snapshot_tx,
                     audio_event_tx,
                     audio_frame_tx,
+                    ducking,
                     initial_output_device,
                 );
             });
@@ -423,6 +432,7 @@ impl NativeAudioPlayer {
             cookies_file,
             initial_volume.min(100),
             initial_video_enabled,
+            initial_normalize,
             initial_ytdlp_override,
             initial_cookies_browser,
         ));
@@ -498,6 +508,10 @@ impl NativeAudioPlayer {
         let _ = self.tx.send(ControlCmd::SetVideoEnabled(enabled));
     }
 
+    pub fn set_normalize(&self, enabled: bool) {
+        let _ = self.tx.send(ControlCmd::SetNormalize(enabled));
+    }
+
     pub fn set_output_device(&self, device_name: Option<String>) {
         let _ = self.tx.send(ControlCmd::SetOutputDevice(device_name));
     }
@@ -529,6 +543,7 @@ async fn run_control_loop(
     cookies_file: PathBuf,
     mut volume: u8,
     mut video_enabled: bool,
+    mut normalize: bool,
     mut ytdlp_override: String,
     mut cookies_browser: String,
 ) {
@@ -624,12 +639,13 @@ async fn run_control_loop(
                 let overlay_tx_clone = overlay_frame_tx.clone();
                 let latest_jpeg_clone = latest_jpeg_tx.clone();
                 let ev_tx_clone = event_tx.clone();
-                let use_video = video_enabled || overlay_frame_tx.receiver_count() > 0;
+                let use_video = video_enabled || normalize || overlay_frame_tx.receiver_count() > 0;
                 let cached = cached_media_path(&cache_dir, &video_id);
                 let cached_file = cached.is_file().then_some(cached);
                 let cache_dir_clone = cache_dir.clone();
                 let cookies_clone = cookies_browser.clone();
                 let cookies_file_clone = cookies_file.clone();
+                let normalize_now = normalize;
 
                 active_task = Some(tokio::spawn(async move {
                     let res = if use_video && let Some(ffmpeg_path) = ffmpeg {
@@ -641,6 +657,7 @@ async fn run_control_loop(
                             &cache_dir_clone,
                             &cookies_clone,
                             &cookies_file_clone,
+                            normalize_now,
                             start_position_secs,
                             vol_f32,
                             clock,
@@ -730,12 +747,14 @@ async fn run_control_loop(
                     let overlay_tx_clone = overlay_frame_tx.clone();
                     let latest_jpeg_clone = latest_jpeg_tx.clone();
                     let ev_tx_clone = event_tx.clone();
-                    let use_video = video_enabled || overlay_frame_tx.receiver_count() > 0;
+                    let use_video =
+                        video_enabled || normalize || overlay_frame_tx.receiver_count() > 0;
                     let cached = cached_media_path(&cache_dir, &vid);
                     let cached_file = cached.is_file().then_some(cached);
                     let cache_dir_clone = cache_dir.clone();
                     let cookies_clone = cookies_browser.clone();
                     let cookies_file_clone = cookies_file.clone();
+                    let normalize_now = normalize;
                     snapshot_tx.send_modify(|snap| {
                         snap.video_id = Some(vid.clone());
                         snap.status = PlaybackStatus::Loading(vid.clone());
@@ -751,6 +770,7 @@ async fn run_control_loop(
                                 &cache_dir_clone,
                                 &cookies_clone,
                                 &cookies_file_clone,
+                                normalize_now,
                                 secs,
                                 vol_f32,
                                 clock,
@@ -792,6 +812,9 @@ async fn run_control_loop(
                 if !enabled {
                     let _ = video_frame_tx.send(None);
                 }
+            }
+            ControlCmd::SetNormalize(enabled) => {
+                normalize = enabled;
             }
             ControlCmd::SetOutputDevice(device_name) => {
                 let _ = audio_tx.send(AudioThreadCmd::SetOutputDevice(device_name));
@@ -844,6 +867,7 @@ async fn run_ffmpeg_av_pipeline(
     cache_dir: &Path,
     cookies_browser: &str,
     cookies_file: &Path,
+    normalize: bool,
     start_position_secs: f64,
     volume: f32,
     clock: Arc<PlaybackClock>,
@@ -917,9 +941,12 @@ async fn run_ffmpeg_av_pipeline(
     }
 
     // Output 1: 48 kHz stereo f32le PCM audio over local TCP loopback.
+    ff_cmd.args(["-map", "0:a:0"]);
+    if normalize {
+        // Dynamic loudness normalizer smooths loud/quiet YouTube song requests in real time.
+        ff_cmd.args(["-af", "dynaudnorm=f=150:g=15:p=0.90:m=10.0"]);
+    }
     ff_cmd.args([
-        "-map",
-        "0:a:0",
         "-f",
         "f32le",
         "-ar",
@@ -1427,6 +1454,7 @@ fn run_audio_thread(
     snapshot_tx: watch::Sender<PlayerSnapshot>,
     event_tx: mpsc::UnboundedSender<PlayerEvent>,
     video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
+    ducking: Arc<DuckingState>,
     mut preferred_device: Option<String>,
 ) {
     // Only open the OS audio device while actively playing to avoid idle xruns/underruns.
@@ -1473,8 +1501,13 @@ fn run_audio_thread(
 
                     let new_player = Player::connect_new(sink.mixer());
                     new_player.set_volume(volume);
-                    let source =
-                        BufferedPcmSource::new(pcm_rx, sample_rate, channels, Arc::clone(&clock));
+                    let source = BufferedPcmSource::new(
+                        pcm_rx,
+                        sample_rate,
+                        channels,
+                        Arc::clone(&clock),
+                        Arc::clone(&ducking),
+                    );
                     new_player.append(source);
                     new_player.play();
 
@@ -1604,6 +1637,92 @@ fn open_output_sink(preferred_name: Option<&str>) -> Result<rodio::MixerDeviceSi
         tracing::warn!(device = %wanted, "preferred audio device not found; falling back to default");
     }
     DeviceSinkBuilder::open_default_sink().map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// Result of probing local browsers and saved `cookies.txt` against `yt-dlp`.
+#[derive(Debug, Clone)]
+pub struct CookieProbeReport {
+    pub working_source: Option<String>,
+    pub summary: String,
+}
+
+/// Tests saved `cookies.txt` (if present) and installed browsers in order to find a working
+/// cookie source for `yt-dlp`, returning the first one that passes a YouTube simulation probe.
+pub async fn probe_youtube_cookies(
+    ytdlp_override: &str,
+    bin_dir: &Path,
+    cookies_file: &Path,
+) -> Result<CookieProbeReport> {
+    let ytdlp = locate_ytdlp(ytdlp_override, bin_dir)
+        .context("yt-dlp is not installed — click 'Install / Update yt-dlp' first")?;
+
+    let mut candidates: Vec<&'static str> = Vec::new();
+    if cookies_file.is_file() {
+        candidates.push(COOKIES_SOURCE_FILE);
+    }
+    #[cfg(target_os = "macos")]
+    candidates.extend(["firefox", "chrome", "brave", "safari", "edge", "chromium"]);
+    #[cfg(target_os = "windows")]
+    candidates.extend(["firefox", "edge", "chrome", "brave", "opera", "vivaldi"]);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    candidates.extend(["firefox", "chrome", "chromium", "brave", "vivaldi", "opera"]);
+
+    let mut notes = Vec::new();
+    for source in candidates {
+        let mut cmd = Command::new(&ytdlp);
+        cmd.args([
+            "--simulate",
+            "--no-playlist",
+            "--no-warnings",
+            "--quiet",
+            "--socket-timeout",
+            "8",
+        ]);
+        apply_ytdlp_cookies_args(&mut cmd, source, cookies_file);
+        cmd.arg("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let res = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await;
+        match res {
+            Ok(Ok(out)) if out.status.success() => {
+                let label = if source == COOKIES_SOURCE_FILE {
+                    "cookies.txt"
+                } else {
+                    source
+                };
+                return Ok(CookieProbeReport {
+                    working_source: Some(source.to_owned()),
+                    summary: format!("Found working YouTube cookies from {label} — activated."),
+                });
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let short = first_error_line(&stderr).unwrap_or("failed");
+                notes.push(format!("{source}: {short}"));
+            }
+            Ok(Err(err)) => {
+                notes.push(format!("{source}: {err}"));
+            }
+            Err(_) => {
+                notes.push(format!("{source}: timed out"));
+            }
+        }
+    }
+
+    let detail = notes.into_iter().take(3).collect::<Vec<_>>().join(" · ");
+    Ok(CookieProbeReport {
+        working_source: None,
+        summary: format!(
+            "No browser cookies worked automatically ({detail}). Use 'Paste cookies from Clipboard' instead."
+        ),
+    })
 }
 
 fn sanitize_video_id(video_id: &str) -> String {
@@ -1828,8 +1947,13 @@ mod tests {
     fn buffered_pcm_source_outputs_silence_on_empty_and_ends_on_close() {
         let (tx, rx) = std_mpsc::sync_channel(4);
         let clock = Arc::new(PlaybackClock::new(0.0));
-        let mut src =
-            BufferedPcmSource::new(rx, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, Arc::clone(&clock));
+        let mut src = BufferedPcmSource::new(
+            rx,
+            AUDIO_SAMPLE_RATE,
+            AUDIO_CHANNELS,
+            Arc::clone(&clock),
+            Arc::new(DuckingState::new()),
+        );
 
         // Empty channel yields silence without blocking.
         assert_eq!(src.next(), Some(0.0));
@@ -1885,6 +2009,7 @@ mod tests {
                 Path::new("/tmp/twir-desktop-test-cache"),
                 "",
                 Path::new("/nonexistent"),
+                false,
                 104.0,
                 0.5,
                 clock_clone,

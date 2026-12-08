@@ -564,6 +564,21 @@ impl TwirClient {
         Ok(())
     }
 
+    pub async fn song_requests_reorder(&self, video_ids: &[String]) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            video_ids: &'a [String],
+        }
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::POST,
+                "/v1/song-requests/reorder",
+                Some(&Body { video_ids }),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn song_requests_settings(&self) -> Result<SongRequestsSettings, ApiError> {
         let env: DataEnvelope<SongRequestsSettings> = self
             .authed_request(Method::GET, "/v1/song-requests/settings", None::<&()>)
@@ -716,6 +731,54 @@ impl TwirClient {
                 &format!("/v1/song-requests/playlist/items/{item_id}/play"),
                 None::<&()>,
             )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn song_requests_playlist_reorder(&self, item_ids: &[Uuid]) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            item_ids: &'a [Uuid],
+        }
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::POST,
+                "/v1/song-requests/playlist/reorder",
+                Some(&Body { item_ids }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Starts the channel's Be Right Back overlay timer (requires `overlays:edit` scope).
+    pub async fn overlays_brb_start(
+        &self,
+        minutes: i32,
+        text: Option<String>,
+    ) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body {
+            time: i32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            text: Option<String>,
+        }
+        let _: serde_json::Value = self
+            .authed_request(
+                Method::PUT,
+                "/v1/channels/overlays/brb/start",
+                Some(&Body {
+                    time: minutes.clamp(1, 720),
+                    text: text.filter(|s| !s.trim().is_empty()),
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Stops the channel's Be Right Back overlay timer (requires `overlays:edit` scope).
+    pub async fn overlays_brb_stop(&self) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .authed_request(Method::PUT, "/v1/channels/overlays/brb/stop", None::<&()>)
             .await?;
         Ok(())
     }

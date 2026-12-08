@@ -21,7 +21,7 @@ use crate::config::StoredTokens;
 
 /// Scopes requested by the desktop companion.
 /// `edit` implies `read` on Twir.
-pub const DEFAULT_SCOPES: &str = "song_requests:edit overlays:read dashboard:read";
+pub const DEFAULT_SCOPES: &str = "song_requests:edit overlays:edit dashboard:read";
 
 /// Maximum time to wait for the user to finish browser consent.
 const AUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);

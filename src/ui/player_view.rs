@@ -17,6 +17,42 @@ use super::components::{
 use super::theme::{self, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 use super::{SongRequestsSubTab, TwirDesktopApp};
 
+#[derive(Clone)]
+struct QueueDragPayload {
+    index: usize,
+    title: String,
+}
+
+struct DragGhostView {
+    title: String,
+}
+
+impl Render for DragGhostView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(RADIUS_MD)
+            .bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::primary())
+            .shadow(theme::media_shadow())
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(lucide("grip-vertical", 13., theme::primary_soft_text()))
+            .child(
+                div()
+                    .max_w(px(260.))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink_primary())
+                    .truncate()
+                    .child(self.title.clone()),
+            )
+    }
+}
+
 impl TwirDesktopApp {
     pub(crate) fn render_song_requests_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let underline_tab = |id: &'static str, label: &'static str, tab: SongRequestsSubTab| {
@@ -47,7 +83,7 @@ impl TwirDesktopApp {
                     match tab {
                         SongRequestsSubTab::Settings => this.fetch_sr_settings(),
                         SongRequestsSubTab::Playlist => this.fetch_fallback_playlist(cx),
-                        SongRequestsSubTab::Playback => {}
+                        SongRequestsSubTab::Playback | SongRequestsSubTab::History => {}
                     }
                     cx.notify();
                 }))
@@ -80,6 +116,11 @@ impl TwirDesktopApp {
                 SongRequestsSubTab::Playlist,
             ))
             .child(underline_tab(
+                "sr-tab-history",
+                "History",
+                SongRequestsSubTab::History,
+            ))
+            .child(underline_tab(
                 "sr-tab-settings",
                 "Settings",
                 SongRequestsSubTab::Settings,
@@ -96,6 +137,7 @@ impl TwirDesktopApp {
         let body: AnyElement = match self.sr_sub_tab {
             SongRequestsSubTab::Playback => self.render_playback_workspace(cx).into_any_element(),
             SongRequestsSubTab::Playlist => self.render_fallback_playlist_view(cx),
+            SongRequestsSubTab::History => self.render_track_history_view(cx).into_any_element(),
             SongRequestsSubTab::Settings => self.render_sr_settings_view(cx),
         };
 
@@ -714,9 +756,13 @@ impl TwirDesktopApp {
         is_current: bool,
         is_last: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let play_id = item.id.clone();
         let delete_id = item.id.clone();
+        let drag_payload = QueueDragPayload {
+            index: idx,
+            title: item.title.clone(),
+        };
         let requester = if item.ordered_by_display_name.is_empty() {
             &item.ordered_by_name
         } else {
@@ -724,6 +770,7 @@ impl TwirDesktopApp {
         };
 
         let mut row = div()
+            .id(("queue-row", idx))
             .w_full()
             .px_4()
             .py_3()
@@ -742,31 +789,52 @@ impl TwirDesktopApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2p5();
+            .gap_2p5()
+            .on_drag(drag_payload, |payload, _offset, _window, cx| {
+                let title = payload.title.clone();
+                cx.new(|_| DragGhostView { title })
+            })
+            .drag_over::<QueueDragPayload>(|style, _payload, _window, _cx| {
+                style.border_t_2().border_color(theme::primary())
+            })
+            .on_drop::<QueueDragPayload>(cx.listener(
+                move |this, payload: &QueueDragPayload, _window, cx| {
+                    this.reorder_queue_item(payload.index, idx, cx);
+                },
+            ));
 
         if !is_last {
             row = row.border_b_1().border_color(theme::border_hairline());
         }
 
         row
-            // Position index or live playing indicator
+            // Drag handle + position index or live playing indicator
             .child(
                 div()
-                    .w(px(20.))
+                    .cursor_grab()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .child(if is_current {
-                        lucide("volume-2", 14., theme::primary_soft_text()).into_any_element()
-                    } else {
+                    .gap_1p5()
+                    .child(lucide("grip-vertical", 13., theme::ink_muted()))
+                    .child(
                         div()
-                            .font_family(theme::mono_font())
-                            .text_xs()
-                            .text_color(theme::ink_muted())
-                            .child(format!("{}", idx + 1))
-                            .into_any_element()
-                    }),
+                            .w(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if is_current {
+                                lucide("volume-2", 14., theme::primary_soft_text())
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .child(format!("{}", idx + 1))
+                                    .into_any_element()
+                            }),
+                    ),
             )
             // Track title + requester
             .child(
@@ -1116,6 +1184,21 @@ impl TwirDesktopApp {
                     .justify_end()
                     .gap(right_gap)
                     .child(icon_btn_tip(
+                        "dock-mini-player",
+                        "picture-in-picture-2",
+                        right_btn_size,
+                        14.,
+                        self.mini_player_window.is_some(),
+                        if self.mini_player_window.is_some() {
+                            "Close Mini-Player"
+                        } else {
+                            "Open Always-on-Top Mini-Player"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_mini_player(cx);
+                        }),
+                    ))
+                    .child(icon_btn_tip(
                         "dock-lyrics-cinema",
                         "mic-vocal",
                         right_btn_size,
@@ -1177,6 +1260,204 @@ impl TwirDesktopApp {
                             .child(format!("{}%", self.config.volume)),
                     ),
             )
+    }
+    fn render_track_history_view(&self, cx: &mut Context<Self>) -> Div {
+        let entries = self.history.entries();
+        let count = entries.len();
+
+        let body: AnyElement = if entries.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(beta_empty_state(
+                    "clock",
+                    "No track history yet",
+                    "Tracks played via Song Requests or fallback playlist will appear here with 1-click replay, save, and ban actions.",
+                ))
+                .into_any_element()
+        } else {
+            let mut list = div()
+                .id("sr-history-scroll")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll();
+
+            for (idx, entry) in entries.iter().enumerate() {
+                let is_last = idx + 1 == count;
+                let play_vid = entry.video_id.clone();
+                let add_vid = entry.video_id.clone();
+                let add_title = entry.title.clone();
+                let ban_vid = entry.video_id.clone();
+                let ban_title = entry.title.clone();
+                let time_str = entry
+                    .played_at
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M")
+                    .to_string();
+
+                let mut row = div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3();
+
+                if !is_last {
+                    row = row.border_b_1().border_color(theme::border_hairline());
+                }
+
+                row = row
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .flex_shrink_0()
+                            .font_family(theme::mono_font())
+                            .text_xs()
+                            .text_color(theme::ink_muted())
+                            .child(time_str),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::ink_primary())
+                                    .truncate()
+                                    .child(entry.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .truncate()
+                                    .child(format!(
+                                        "{} · youtu.be/{}",
+                                        entry.requester, entry.video_id
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .children((entry.duration_seconds > 0).then(|| {
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .mr_1()
+                                    .child(format_secs(entry.duration_seconds))
+                            }))
+                            .child(icon_btn_tip(
+                                ("history-play", idx),
+                                "play",
+                                28.,
+                                14.,
+                                false,
+                                "Play again",
+                                cx.listener(move |this, _, _, _| {
+                                    this.play_video(play_vid.clone());
+                                }),
+                            ))
+                            .child(icon_btn_tip(
+                                ("history-add-pl", idx),
+                                "plus",
+                                28.,
+                                14.,
+                                false,
+                                "Add to fallback playlist",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.add_history_track_to_playlist(
+                                        add_vid.clone(),
+                                        add_title.clone(),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(icon_btn_tip(
+                                ("history-ban", idx),
+                                "ban",
+                                28.,
+                                14.,
+                                false,
+                                "Ban track (deny list)",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.ban_history_track(ban_vid.clone(), ban_title.clone(), cx);
+                                }),
+                            )),
+                    );
+
+                list = list.child(row);
+            }
+            list.into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .rounded(RADIUS_LG)
+            .bg(theme::bg_card())
+            .overflow_hidden()
+            .child(
+                div()
+                    .px_4()
+                    .pt_3p5()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(theme::border_hairline())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::ink_primary())
+                                    .child("Recently Played"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .child(format!("{count} tracks")),
+                            ),
+                    )
+                    .child(action_btn_sm(
+                        "history-clear-btn",
+                        BtnVariant::Secondary,
+                        Some("trash-2"),
+                        "Clear History",
+                        cx.listener(|this, _, _, cx| {
+                            this.clear_track_history(cx);
+                        }),
+                    )),
+            )
+            .child(body)
     }
 }
 

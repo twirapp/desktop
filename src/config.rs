@@ -51,6 +51,8 @@ pub enum PresenceSource {
     SongRequests,
     /// Only show Twir Now Playing overlay sources (Spotify, Last.fm, VK, Trula).
     NowPlaying,
+    /// Prefer local OS System Media (Windows SMTC / Linux MPRIS / macOS MediaRemote).
+    SystemMedia,
 }
 
 /// Cached profile metadata for the signed-in Twir user.
@@ -93,6 +95,51 @@ pub struct AppConfig {
     /// Optional browser name passed to `yt-dlp --cookies-from-browser` (e.g. `chrome`, `firefox`).
     #[serde(default)]
     pub youtube_cookies_browser: String,
+    /// Enable dynamic loudness normalization (`ffmpeg dynaudnorm`) for YouTube playback.
+    #[serde(default)]
+    pub audio_normalize: bool,
+    /// Automatically lower Song Requests volume while the streamer speaks into the microphone.
+    #[serde(default)]
+    pub auto_ducking_enabled: bool,
+    /// Target music volume percentage while speaking (`10..=90`, default `35`).
+    #[serde(default = "default_auto_ducking_level")]
+    pub auto_ducking_level: u8,
+    /// Microphone RMS speech detection threshold (`0.01..=0.5`, default `0.05`).
+    #[serde(default = "default_auto_ducking_threshold")]
+    pub auto_ducking_threshold: f32,
+    /// Automatically check GitHub Releases on startup and surface What's New changelog.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Last app version whose What's New changelog the user acknowledged.
+    #[serde(default)]
+    pub last_seen_version: String,
+    /// Start Twir Desktop automatically when logging into the OS.
+    #[serde(default)]
+    pub launch_at_login: bool,
+    /// Keep running in the system tray when closing the main window.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    /// Enable local OBS WebSocket v5 direct bridge.
+    #[serde(default)]
+    pub obs_ws_enabled: bool,
+    /// OBS WebSocket v5 URL (default `ws://127.0.0.1:4455`).
+    #[serde(default = "default_obs_ws_url")]
+    pub obs_ws_url: String,
+    /// Optional OBS WebSocket v5 authentication password.
+    #[serde(default)]
+    pub obs_ws_password: String,
+    /// Read local OS media sessions (MPRIS / SMTC / MediaRemote) for Discord RPC & overlay.
+    #[serde(default = "default_true")]
+    pub system_now_playing_enabled: bool,
+    /// Quick volume preset for gaming (`0..=100`).
+    #[serde(default = "default_volume_preset_game")]
+    pub volume_preset_game: u8,
+    /// Quick volume preset for Just Chatting (`0..=100`).
+    #[serde(default = "default_volume_preset_chat")]
+    pub volume_preset_chat: u8,
+    /// Default BRB timer duration in minutes for Quick Stream Controls.
+    #[serde(default = "default_brb_minutes")]
+    pub brb_default_minutes: i32,
     /// Discord Rich Presence enabled toggle.
     pub discord_rpc_enabled: bool,
     /// Discord Application ID used for Rich Presence IPC.
@@ -122,6 +169,21 @@ impl Default for AppConfig {
             volume: 50,
             ytdlp_path: String::new(),
             youtube_cookies_browser: String::new(),
+            audio_normalize: false,
+            auto_ducking_enabled: false,
+            auto_ducking_level: default_auto_ducking_level(),
+            auto_ducking_threshold: default_auto_ducking_threshold(),
+            auto_check_updates: true,
+            last_seen_version: String::new(),
+            launch_at_login: false,
+            minimize_to_tray: true,
+            obs_ws_enabled: false,
+            obs_ws_url: default_obs_ws_url(),
+            obs_ws_password: String::new(),
+            system_now_playing_enabled: true,
+            volume_preset_game: default_volume_preset_game(),
+            volume_preset_chat: default_volume_preset_chat(),
+            brb_default_minutes: default_brb_minutes(),
             discord_rpc_enabled: true,
             discord_app_id: env_or_compiled("TWIR_DISCORD_APP_ID", COMPILED_DISCORD_APP_ID)
                 .unwrap_or_default(),
@@ -168,6 +230,34 @@ impl AppConfig {
             trimmed.to_owned()
         }
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_auto_ducking_level() -> u8 {
+    35
+}
+
+fn default_auto_ducking_threshold() -> f32 {
+    0.05
+}
+
+fn default_obs_ws_url() -> String {
+    "ws://127.0.0.1:4455".to_owned()
+}
+
+fn default_volume_preset_game() -> u8 {
+    25
+}
+
+fn default_volume_preset_chat() -> u8 {
+    55
+}
+
+fn default_brb_minutes() -> i32 {
+    5
 }
 
 /// Stored OAuth tokens (redacted in `Debug` output).
@@ -243,6 +333,10 @@ impl AppStore {
 
     pub fn youtube_cookies_path(&self) -> PathBuf {
         self.data_dir.join("youtube-cookies.txt")
+    }
+
+    pub fn history_path(&self) -> PathBuf {
+        self.data_dir.join("history.json")
     }
 
     pub fn count_saved_youtube_cookies(&self) -> usize {

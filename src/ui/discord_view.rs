@@ -145,6 +145,19 @@ impl TwirDesktopApp {
                                             }),
                                         ))
                                         .child(segment_btn(
+                                            "src-sys",
+                                            None,
+                                            "System Media",
+                                            source == PresenceSource::SystemMedia,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.config.presence_source =
+                                                    PresenceSource::SystemMedia;
+                                                let _ = this.store.save_config(&this.config);
+                                                this.reconcile_discord_presence();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(segment_btn(
                                             "src-np",
                                             None,
                                             "Now Playing",
@@ -160,6 +173,70 @@ impl TwirDesktopApp {
                                 ),
                         ),
                     )
+                    .child({
+                        let sys_enabled = self.config.system_now_playing_enabled;
+                        let sys_desc = match &self.system_media_track {
+                            Some(track) if track.is_playing => {
+                                if track.artist.is_empty() {
+                                    format!("Detected: {} ({})", track.title, track.source_app)
+                                } else {
+                                    format!(
+                                        "Detected: {} — {} ({})",
+                                        track.artist, track.title, track.source_app
+                                    )
+                                }
+                            }
+                            _ if sys_enabled => {
+                                "Listening for external players (Spotify, Yandex Music, Apple Music, browsers)…".to_owned()
+                            }
+                            _ => "Disabled — enable to mirror external OS media players to Discord RPC & OBS overlay.".to_owned(),
+                        };
+                        let sys_active = self
+                            .system_media_track
+                            .as_ref()
+                            .is_some_and(|t| t.is_playing);
+                        section_panel(
+                            "System Now Playing Bridge",
+                            Some("Reads external OS media sessions (Windows SMTC, macOS, Linux MPRIS) while ignoring Twir Desktop."),
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(pill_badge(
+                                        if sys_active {
+                                            "Playing"
+                                        } else if sys_enabled {
+                                            "Idle"
+                                        } else {
+                                            "Off"
+                                        },
+                                        if sys_active {
+                                            BadgeTone::Success
+                                        } else {
+                                            BadgeTone::Neutral
+                                        },
+                                        sys_active,
+                                    ))
+                                    .child(toggle_switch(
+                                        "system-np-enabled",
+                                        sys_enabled,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_system_now_playing(!sys_enabled, cx);
+                                        }),
+                                    ))
+                                    .into_any_element(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .px_4()
+                                .py_3()
+                                .text_xs()
+                                .text_color(theme::ink_secondary())
+                                .child(sys_desc),
+                        )
+                    })
                     .child(
                         section_panel(
                             "Twir Now Playing Channel",
@@ -488,6 +565,19 @@ impl TwirDesktopApp {
                                                 .flex_wrap()
                                                 .gap_2()
                                                 .child(action_btn_sm(
+                                                    "probe-yt-cookies-btn",
+                                                    BtnVariant::Primary,
+                                                    Some("wand-sparkles"),
+                                                    if self.cookies_probing {
+                                                        "Testing…"
+                                                    } else {
+                                                        "Auto-detect & Test"
+                                                    },
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.probe_youtube_cookies_action(cx);
+                                                    }),
+                                                ))
+                                                .child(action_btn_sm(
                                                     "paste-yt-cookies-btn",
                                                     BtnVariant::Secondary,
                                                     Some("clipboard-paste"),
@@ -555,7 +645,267 @@ impl TwirDesktopApp {
                                 ),
                         ),
                     )
-                    .child(
+                    .child({
+                        let normalize_on = self.config.audio_normalize;
+                        let ducking_on = self.config.auto_ducking_enabled;
+                        let duck_level = self.config.auto_ducking_level;
+                        let ducking_active = self.ducking.state().is_ducking();
+                        let mic_rms = self.ducking.state().mic_level();
+                        let mic_pct = (mic_rms * 300.0).clamp(0.0, 100.0) as u8;
+                        section_panel(
+                            "Audio Processing",
+                            Some("Dynamic loudness leveling and automatic microphone voice ducking."),
+                            Some(
+                                pill_badge(
+                                    if ducking_active {
+                                        "Ducking Active"
+                                    } else if ducking_on {
+                                        "Mic Monitoring"
+                                    } else {
+                                        "Standard"
+                                    },
+                                    if ducking_active {
+                                        BadgeTone::Warning
+                                    } else if ducking_on {
+                                        BadgeTone::Success
+                                    } else {
+                                        BadgeTone::Neutral
+                                    },
+                                    ducking_on,
+                                )
+                                .into_any_element(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::ink_primary())
+                                                        .child("Loudness Normalization"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::ink_muted())
+                                                        .child("Levels loud and quiet YouTube videos evenly via ffmpeg dynaudnorm."),
+                                                ),
+                                        )
+                                        .child(toggle_switch(
+                                            "audio-normalize-toggle",
+                                            normalize_on,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_audio_normalize(!normalize_on, cx);
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .pt_3()
+                                        .border_t_1()
+                                        .border_color(theme::border_hairline())
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_4()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::ink_primary())
+                                                                .child("Mic Auto-Ducking"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::ink_muted())
+                                                                .child("Smoothly lowers Song Requests volume while you speak into your default mic."),
+                                                        ),
+                                                )
+                                                .child(toggle_switch(
+                                                    "audio-ducking-toggle",
+                                                    ducking_on,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_auto_ducking(!ducking_on, cx);
+                                                    }),
+                                                )),
+                                        )
+                                        .children(ducking_on.then(|| {
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::ink_muted())
+                                                                .child("Music level while talking:"),
+                                                        )
+                                                        .children([(20u8, "20%"), (35, "35%"), (50, "50%"), (65, "65%")].into_iter().map(
+                                                            |(lvl, label)| {
+                                                                segment_btn(
+                                                                    ("duck-lvl", usize::from(lvl)),
+                                                                    None,
+                                                                    label,
+                                                                    duck_level == lvl,
+                                                                    cx.listener(move |this, _, _, cx| {
+                                                                        this.set_auto_ducking_level(lvl, cx);
+                                                                    }),
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(lucide("mic", 13., theme::ink_muted()))
+                                                        .child(
+                                                            div()
+                                                                .w(px(80.))
+                                                                .h(px(6.))
+                                                                .rounded_full()
+                                                                .bg(theme::bg_muted())
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(relative(
+                                                                            f32::from(mic_pct) / 100.0,
+                                                                        ))
+                                                                        .bg(if ducking_active {
+                                                                            theme::status_warning()
+                                                                        } else {
+                                                                            theme::status_success()
+                                                                        }),
+                                                                ),
+                                                        ),
+                                                )
+                                        })),
+                                ),
+                        )
+                    })
+                    .child({
+                        let autostart_on = self.config.launch_at_login;
+                        let tray_on = self.config.minimize_to_tray;
+                        section_panel(
+                            "Desktop Behavior",
+                            Some("System tray integration and automatic startup with your OS."),
+                            None,
+                        )
+                        .child(
+                            div()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::ink_primary())
+                                                        .child("Launch at Login"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::ink_muted())
+                                                        .child("Start Twir Desktop automatically when you sign in to your computer."),
+                                                ),
+                                        )
+                                        .child(toggle_switch(
+                                            "launch-at-login-toggle",
+                                            autostart_on,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_launch_at_login(!autostart_on, cx);
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .pt_3()
+                                        .border_t_1()
+                                        .border_color(theme::border_hairline())
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::ink_primary())
+                                                        .child("Minimize to Tray on Close"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::ink_muted())
+                                                        .child("Keep music, hotkeys, and OBS bridge alive when closing the main window. Use Tray -> Quit to exit."),
+                                                ),
+                                        )
+                                        .child(toggle_switch(
+                                            "minimize-to-tray-toggle",
+                                            tray_on,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_minimize_to_tray(!tray_on, cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                    })
+                    .child({
+                        let auto_check = self.config.auto_check_updates;
                         section_panel(
                             "App Updates",
                             Some("Automatic delta updates via GitHub Releases & Velopack."),
@@ -565,10 +915,19 @@ impl TwirDesktopApp {
                                     .items_center()
                                     .gap_2()
                                     .child(action_btn_sm(
+                                        "open-whats-new-btn",
+                                        BtnVariant::Ghost,
+                                        Some("sparkles"),
+                                        "What's New",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_whats_new_modal(cx);
+                                        }),
+                                    ))
+                                    .child(action_btn_sm(
                                         "open-changelog-btn",
                                         BtnVariant::Ghost,
                                         Some("external-link"),
-                                        "Release Notes",
+                                        "GitHub",
                                         cx.listener(|this, _, _, _| {
                                             let url = this.update_status.changelog_url();
                                             let _ = open::that(&url);
@@ -601,11 +960,37 @@ impl TwirDesktopApp {
                             div()
                                 .px_4()
                                 .py_3()
-                                .text_xs()
-                                .text_color(theme::ink_secondary())
-                                .child(self.update_status.label()),
-                        ),
-                    ),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::ink_secondary())
+                                        .child(self.update_status.label()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::ink_muted())
+                                                .child("Check on startup"),
+                                        )
+                                        .child(toggle_switch(
+                                            "auto-check-updates-toggle",
+                                            auto_check,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_auto_check_updates(!auto_check, cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                    }),
             )
     }
 }

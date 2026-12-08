@@ -7,11 +7,47 @@ use crate::twir_api::{FallbackPlaylistItem, FallbackPlaylistSearchItem};
 use super::TwirDesktopApp;
 use super::components::{
     BadgeTone, BtnVariant, action_btn, action_btn_sm, beta_empty_state, beta_input,
-    beta_switch_card, icon_btn, pill_badge,
+    beta_switch_card, icon_btn, lucide, pill_badge,
 };
 use super::theme::{self, RADIUS_LG, RADIUS_MD};
 
 const PLAYLIST_PAGE_SIZE: usize = 20;
+
+#[derive(Clone)]
+struct PlaylistDragPayload {
+    index: usize,
+    title: String,
+}
+
+struct PlaylistDragGhost {
+    title: String,
+}
+
+impl Render for PlaylistDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(RADIUS_MD)
+            .bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::primary())
+            .shadow(theme::media_shadow())
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(lucide("grip-vertical", 13., theme::primary_soft_text()))
+            .child(
+                div()
+                    .max_w(px(260.))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink_primary())
+                    .truncate()
+                    .child(self.title.clone()),
+            )
+    }
+}
 
 impl TwirDesktopApp {
     pub(crate) fn render_fallback_playlist_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -139,7 +175,7 @@ impl TwirDesktopApp {
                 let is_last = idx + 1 == count;
                 let global_idx = page * PLAYLIST_PAGE_SIZE + idx + 1;
                 rows = rows.child(
-                    self.render_playlist_item_row(global_idx, item, is_current, is_last, cx),
+                    self.render_playlist_item_row(idx, global_idx, item, is_current, is_last, cx),
                 );
             }
             rows.into_any_element()
@@ -450,15 +486,21 @@ impl TwirDesktopApp {
 
     fn render_playlist_item_row(
         &self,
+        local_idx: usize,
         number: usize,
         item: &FallbackPlaylistItem,
         is_current: bool,
         is_last: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let play_id = item.id;
         let del_id = item.id;
+        let drag_payload = PlaylistDragPayload {
+            index: local_idx,
+            title: item.title.clone(),
+        };
         let mut row = div()
+            .id(("fallback-item-row", number))
             .w_full()
             .px_4()
             .py_3()
@@ -477,7 +519,19 @@ impl TwirDesktopApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap_3();
+            .gap_3()
+            .on_drag(drag_payload, |payload, _offset, _window, cx| {
+                let title = payload.title.clone();
+                cx.new(|_| PlaylistDragGhost { title })
+            })
+            .drag_over::<PlaylistDragPayload>(|style, _payload, _window, _cx| {
+                style.border_t_2().border_color(theme::primary())
+            })
+            .on_drop::<PlaylistDragPayload>(cx.listener(
+                move |this, payload: &PlaylistDragPayload, _window, cx| {
+                    this.reorder_fallback_playlist_item(payload.index, local_idx, cx);
+                },
+            ));
 
         if !is_last {
             row = row.border_b_1().border_color(theme::border_hairline());
@@ -485,12 +539,21 @@ impl TwirDesktopApp {
 
         row.child(
             div()
-                .w(px(22.))
-                .text_center()
-                .font_family(theme::mono_font())
-                .text_xs()
-                .text_color(theme::ink_muted())
-                .child(format!("{number}")),
+                .cursor_grab()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(lucide("grip-vertical", 13., theme::ink_muted()))
+                .child(
+                    div()
+                        .w(px(22.))
+                        .text_center()
+                        .font_family(theme::mono_font())
+                        .text_xs()
+                        .text_color(theme::ink_muted())
+                        .child(format!("{number}")),
+                ),
         )
         .child(
             div()

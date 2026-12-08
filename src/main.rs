@@ -1,12 +1,18 @@
 //! Twir Desktop — native GPUI companion for Twir.
 
+mod autostart;
 mod config;
 mod discord_rpc;
+mod ducking;
+mod history;
 mod hotkeys;
 mod lyrics;
 mod oauth;
+mod obs_ws;
 mod overlay_server;
 mod player;
+mod system_media;
+mod tray;
 mod twir_api;
 mod ui;
 mod updater;

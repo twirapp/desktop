@@ -35,17 +35,32 @@ pub enum HotkeyAction {
     MuteToggle,
     /// Toggle accepting Song Requests on or off.
     ToggleRequests,
+    /// Start the Be Right Back overlay timer with the configured default duration.
+    BrbStart,
+    /// Stop the Be Right Back overlay timer.
+    BrbStop,
+    /// Apply the "Game" Song Requests volume preset.
+    VolumePresetGame,
+    /// Apply the "Just Chatting" Song Requests volume preset.
+    VolumePresetChat,
+    /// Show or hide the always-on-top Mini-Player window.
+    ToggleMiniPlayer,
 }
 
 impl HotkeyAction {
     /// All supported hotkey actions in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 11] = [
         Self::PlayPause,
         Self::Skip,
         Self::VolumeUp,
         Self::VolumeDown,
         Self::MuteToggle,
         Self::ToggleRequests,
+        Self::BrbStart,
+        Self::BrbStop,
+        Self::VolumePresetGame,
+        Self::VolumePresetChat,
+        Self::ToggleMiniPlayer,
     ];
 
     /// Zero-based index matching [`Self::ALL`].
@@ -57,6 +72,11 @@ impl HotkeyAction {
             Self::VolumeDown => 3,
             Self::MuteToggle => 4,
             Self::ToggleRequests => 5,
+            Self::BrbStart => 6,
+            Self::BrbStop => 7,
+            Self::VolumePresetGame => 8,
+            Self::VolumePresetChat => 9,
+            Self::ToggleMiniPlayer => 10,
         }
     }
 
@@ -69,6 +89,11 @@ impl HotkeyAction {
             Self::VolumeDown => "volume_down",
             Self::MuteToggle => "mute_toggle",
             Self::ToggleRequests => "toggle_requests",
+            Self::BrbStart => "brb_start",
+            Self::BrbStop => "brb_stop",
+            Self::VolumePresetGame => "volume_preset_game",
+            Self::VolumePresetChat => "volume_preset_chat",
+            Self::ToggleMiniPlayer => "toggle_mini_player",
         }
     }
 
@@ -81,6 +106,11 @@ impl HotkeyAction {
             Self::VolumeDown => "Volume Down (-5%)",
             Self::MuteToggle => "Mute / Unmute",
             Self::ToggleRequests => "Toggle Song Requests",
+            Self::BrbStart => "Start BRB Timer",
+            Self::BrbStop => "Stop BRB Timer",
+            Self::VolumePresetGame => "Volume Preset: Game",
+            Self::VolumePresetChat => "Volume Preset: Chat",
+            Self::ToggleMiniPlayer => "Toggle Mini-Player",
         }
     }
 
@@ -93,6 +123,11 @@ impl HotkeyAction {
             Self::VolumeDown => "Decrease player and Twir Song Requests volume by 5%.",
             Self::MuteToggle => "Mute audio or restore the previous non-zero volume.",
             Self::ToggleRequests => "Turn accepting viewer song requests on or off.",
+            Self::BrbStart => "Start your Twir Be Right Back overlay countdown.",
+            Self::BrbStop => "Stop the active Twir Be Right Back overlay countdown.",
+            Self::VolumePresetGame => "Jump Song Requests volume to your Game preset.",
+            Self::VolumePresetChat => "Jump Song Requests volume to your Just Chatting preset.",
+            Self::ToggleMiniPlayer => "Open or close the floating always-on-top Mini-Player.",
         }
     }
 
@@ -105,6 +140,11 @@ impl HotkeyAction {
             Self::VolumeDown => "Ctrl+Shift+Down",
             Self::MuteToggle => "Ctrl+Shift+M",
             Self::ToggleRequests => "Ctrl+Shift+R",
+            Self::BrbStart
+            | Self::BrbStop
+            | Self::VolumePresetGame
+            | Self::VolumePresetChat
+            | Self::ToggleMiniPlayer => "",
         }
     }
 
@@ -117,6 +157,11 @@ impl HotkeyAction {
             Self::VolumeDown => "e.g. Ctrl+Shift+Down",
             Self::MuteToggle => "e.g. Ctrl+Shift+M",
             Self::ToggleRequests => "e.g. Ctrl+Shift+R",
+            Self::BrbStart => "e.g. Ctrl+Shift+B",
+            Self::BrbStop => "e.g. Ctrl+Alt+B",
+            Self::VolumePresetGame => "e.g. Ctrl+Shift+1",
+            Self::VolumePresetChat => "e.g. Ctrl+Shift+2",
+            Self::ToggleMiniPlayer => "e.g. Ctrl+Shift+P",
         }
     }
 }
@@ -133,6 +178,11 @@ pub struct HotkeyConfig {
     pub volume_down: String,
     pub mute_toggle: String,
     pub toggle_requests: String,
+    pub brb_start: String,
+    pub brb_stop: String,
+    pub volume_preset_game: String,
+    pub volume_preset_chat: String,
+    pub toggle_mini_player: String,
 }
 
 impl Default for HotkeyConfig {
@@ -145,6 +195,11 @@ impl Default for HotkeyConfig {
             volume_down: HotkeyAction::VolumeDown.default_binding().to_owned(),
             mute_toggle: HotkeyAction::MuteToggle.default_binding().to_owned(),
             toggle_requests: HotkeyAction::ToggleRequests.default_binding().to_owned(),
+            brb_start: String::new(),
+            brb_stop: String::new(),
+            volume_preset_game: String::new(),
+            volume_preset_chat: String::new(),
+            toggle_mini_player: String::new(),
         }
     }
 }
@@ -159,6 +214,11 @@ impl HotkeyConfig {
             HotkeyAction::VolumeDown => &self.volume_down,
             HotkeyAction::MuteToggle => &self.mute_toggle,
             HotkeyAction::ToggleRequests => &self.toggle_requests,
+            HotkeyAction::BrbStart => &self.brb_start,
+            HotkeyAction::BrbStop => &self.brb_stop,
+            HotkeyAction::VolumePresetGame => &self.volume_preset_game,
+            HotkeyAction::VolumePresetChat => &self.volume_preset_chat,
+            HotkeyAction::ToggleMiniPlayer => &self.toggle_mini_player,
         }
     }
 
@@ -172,6 +232,11 @@ impl HotkeyConfig {
             HotkeyAction::VolumeDown => self.volume_down = trimmed,
             HotkeyAction::MuteToggle => self.mute_toggle = trimmed,
             HotkeyAction::ToggleRequests => self.toggle_requests = trimmed,
+            HotkeyAction::BrbStart => self.brb_start = trimmed,
+            HotkeyAction::BrbStop => self.brb_stop = trimmed,
+            HotkeyAction::VolumePresetGame => self.volume_preset_game = trimmed,
+            HotkeyAction::VolumePresetChat => self.volume_preset_chat = trimmed,
+            HotkeyAction::ToggleMiniPlayer => self.toggle_mini_player = trimmed,
         }
     }
 }

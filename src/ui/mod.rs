@@ -5,13 +5,16 @@ pub mod components;
 mod discord_view;
 mod hotkeys_view;
 mod lyrics_view;
+mod mini_player;
 mod player_view;
 mod playlist_view;
 mod sr_settings_view;
+mod stream_view;
 pub mod theme;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::InputState;
@@ -22,25 +25,38 @@ use gpui_kit::*;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use self::components::{icon_btn, lucide};
+use self::components::{
+    BadgeTone, BtnVariant, action_btn, action_btn_sm, icon_btn, lucide, pill_badge,
+};
 use self::lyrics_view::LyricsLoadState;
+use self::mini_player::{MINI_PLAYER_HEIGHT, MINI_PLAYER_WIDTH, MiniPlayerView};
 
+use crate::autostart;
 use crate::config::{AppConfig, AppStore, CachedUserProfile, PresenceSource, StoredTokens};
 use crate::discord_rpc::{DiscordRpcService, DiscordRpcStatus, PresenceTrack};
+use crate::ducking::{DuckingConfig, MicDuckingService};
+use crate::history::TrackHistoryStore;
 use crate::hotkeys::{HotkeyAction, HotkeyConfig, HotkeyService, HotkeysStatus, validate_config};
 use crate::lyrics::{self, LyricsTrack};
 use crate::oauth;
+use crate::obs_ws::{ObsBridgeService, ObsConfig, ObsSnapshot};
 use crate::overlay_server::{OverlayMetadata, OverlayServerHandle};
 use crate::player::{
-    COOKIES_SOURCE_FILE, NativeAudioPlayer, PlaybackFailureKind, PlaybackStatus, PlayerEvent,
-    PlayerSnapshot, download_managed_ytdlp, list_output_devices,
+    COOKIES_SOURCE_FILE, CookieProbeReport, NativeAudioPlayer, PlaybackFailureKind, PlaybackStatus,
+    PlayerEvent, PlayerSnapshot, download_managed_ytdlp, list_output_devices,
+    probe_youtube_cookies,
 };
+use crate::system_media::{
+    OsMediaCommand, OsMediaControlsService, PublishedOsMedia, SystemNowPlayingService,
+    SystemNowPlayingTrack,
+};
+use crate::tray::{TrayAction, TrayService};
 use crate::twir_api::{
     FallbackPlaylistSearchItem, FallbackPlaylistSettings, FallbackPlaylistView, NowPlayingTrack,
     PlaybackLease, PlaybackOutput, PlaybackState, QueueItem, SongRequestMode, SongRequestsSettings,
     TwirClient,
 };
-use crate::updater::{self, APP_VERSION, UpdateStatus};
+use crate::updater::{self, APP_VERSION, ReleaseNotesEntry, UpdateStatus};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const UI_TICK_IDLE: Duration = Duration::from_millis(250);
@@ -56,6 +72,7 @@ const DEFAULT_RESTORE_VOLUME: u8 = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     SongRequests,
+    StreamControls,
     Hotkeys,
     DiscordRpc,
     AppSettings,
@@ -65,6 +82,7 @@ pub enum NavTab {
 pub enum SongRequestsSubTab {
     Playback,
     Playlist,
+    History,
     Settings,
 }
 
@@ -133,6 +151,14 @@ enum BgEvent {
         label: String,
     },
     YtdlpInstalled(Result<String, String>),
+    CookiesProbed(Result<CookieProbeReport, String>),
+    ReleaseNotesLoaded {
+        title: String,
+        entries: Vec<ReleaseNotesEntry>,
+        open_modal: bool,
+    },
+    BrbActionFinished(Result<String, String>),
+    ReorderResult(Result<(), String>),
     UpdateStatus(UpdateStatus),
     RequestImmediateSync,
     TrackFailed {
@@ -149,6 +175,16 @@ pub struct TwirDesktopApp {
     pub(crate) config: AppConfig,
     pub(crate) api: TwirClient,
     pub(crate) audio: NativeAudioPlayer,
+    pub(crate) ducking: MicDuckingService,
+    pub(crate) obs: ObsBridgeService,
+    pub(crate) obs_snapshot: ObsSnapshot,
+    pub(crate) system_now_playing: SystemNowPlayingService,
+    pub(crate) system_media_track: Option<SystemNowPlayingTrack>,
+    os_media: OsMediaControlsService,
+    _tray: TrayService,
+    minimize_to_tray_flag: Arc<AtomicBool>,
+    pub(crate) history: TrackHistoryStore,
+    pub(crate) mini_player_window: Option<WindowHandle<MiniPlayerView>>,
     pub(crate) overlay: OverlayServerHandle,
     pub(crate) discord: DiscordRpcService,
     pub(crate) hotkeys: HotkeyService,
@@ -215,6 +251,13 @@ pub struct TwirDesktopApp {
     pub(crate) update_status: UpdateStatus,
     pub(crate) ytdlp_installing: bool,
     pub(crate) cookies_help_open: bool,
+    pub(crate) cookies_probing: bool,
+    pub(crate) cookies_probe_report: Option<CookieProbeReport>,
+    pub(crate) brb_busy: bool,
+    pub(crate) whats_new_open: bool,
+    pub(crate) whats_new_title: String,
+    pub(crate) whats_new_entries: Vec<ReleaseNotesEntry>,
+    pub(crate) whats_new_loading: bool,
 
     pub(crate) banner_info: Option<String>,
     pub(crate) banner_error: Option<String>,
@@ -231,9 +274,12 @@ pub struct TwirDesktopApp {
     pub(crate) channel_id_input: Entity<InputState>,
     pub(crate) platform_id_input: Entity<InputState>,
     pub(crate) ytdlp_path_input: Entity<InputState>,
+    pub(crate) obs_url_input: Entity<InputState>,
+    pub(crate) obs_password_input: Entity<InputState>,
+    pub(crate) brb_text_input: Entity<InputState>,
     pub(crate) volume_slider: Entity<SliderState>,
     pub(crate) seek_slider: Entity<SliderState>,
-    hotkey_inputs: [Entity<InputState>; 6],
+    hotkey_inputs: [Entity<InputState>; HotkeyAction::ALL.len()],
 
     // SR settings numeric inputs
     pub(crate) sr_max_requests_input: Entity<InputState>,
@@ -282,7 +328,7 @@ impl TwirDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let config = store.load_config();
+        let mut config = store.load_config();
         let tokens = store.load_tokens();
         let signed_in = tokens.is_some();
         let cached_profile = if signed_in {
@@ -298,17 +344,53 @@ impl TwirDesktopApp {
             config.channel_id,
             tokens,
         );
+        let ducking = MicDuckingService::spawn(DuckingConfig {
+            enabled: config.auto_ducking_enabled,
+            threshold: config.auto_ducking_threshold,
+            duck_percent: config.auto_ducking_level,
+        });
         let (audio, mut player_events) = NativeAudioPlayer::spawn(
             rt.handle(),
             store.bin_dir(),
             store.media_cache_dir(),
             store.youtube_cookies_path(),
+            ducking.state(),
             config.volume,
             config.video_enabled,
+            config.audio_normalize,
             config.audio_output_device.clone(),
             config.ytdlp_path.clone(),
             config.youtube_cookies_browser.clone(),
         );
+        let obs = ObsBridgeService::spawn(
+            rt.handle(),
+            ObsConfig {
+                enabled: config.obs_ws_enabled,
+                url: config.obs_ws_url.clone(),
+                password: config.obs_ws_password.clone(),
+            },
+        );
+        let obs_snapshot = obs.snapshot();
+        let system_now_playing =
+            SystemNowPlayingService::spawn(rt.handle(), config.system_now_playing_enabled);
+        let system_media_track = system_now_playing.current();
+        let (os_media, mut os_media_rx) =
+            OsMediaControlsService::start(extract_platform_hwnd(window));
+        let (tray, mut tray_rx) = TrayService::start(rt.handle());
+        let minimize_to_tray_flag = Arc::new(AtomicBool::new(config.minimize_to_tray));
+        let history = TrackHistoryStore::load(store.history_path());
+
+        let close_tray_flag = Arc::clone(&minimize_to_tray_flag);
+        window.on_window_should_close(cx, move |window, _cx| {
+            if close_tray_flag.load(Ordering::Relaxed) {
+                window.minimize_window();
+                false
+            } else {
+                true
+            }
+        });
+        let main_window_handle = window.window_handle();
+
         let overlay = OverlayServerHandle::spawn(rt.handle(), audio.clone());
         let output_devices = list_output_devices();
         let discord =
@@ -374,6 +456,21 @@ impl TwirDesktopApp {
             InputState::new(window, cx)
                 .placeholder("Leave empty to auto-detect yt-dlp")
                 .default_value(config.ytdlp_path.clone())
+        });
+        let obs_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ws://127.0.0.1:4455")
+                .default_value(config.obs_ws_url.clone())
+        });
+        let obs_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("OBS WebSocket password (optional)")
+                .masked(true)
+                .default_value(config.obs_ws_password.clone())
+        });
+        let brb_text_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional BRB overlay text (e.g. Grabbing coffee)")
         });
 
         let volume_slider = cx.new(|_| {
@@ -500,6 +597,13 @@ impl TwirDesktopApp {
                         app.last_failed_video_id = None;
                     }
                     app.discord_status = app.discord.status();
+                    app.obs_snapshot = app.obs.snapshot();
+                    let next_sys_track = app.system_now_playing.current();
+                    if next_sys_track != app.system_media_track {
+                        app.system_media_track = next_sys_track;
+                        app.reconcile_discord_presence();
+                    }
+                    app.sync_os_media_controls();
                     app.poll_video_frame();
                     app.update_lyrics_animation();
                     app.sync_overlay_state();
@@ -548,6 +652,85 @@ impl TwirDesktopApp {
         })
         .detach();
 
+        let os_media_window_handle = main_window_handle;
+        cx.spawn(async move |this, cx| {
+            while let Some(cmd) = os_media_rx.recv().await {
+                match cmd {
+                    OsMediaCommand::Raise => {
+                        let _ = os_media_window_handle.update(cx, |_, window, cx| {
+                            window.activate_window();
+                            cx.activate(true);
+                        });
+                    }
+                    OsMediaCommand::Quit => {
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                    other => {
+                        if this
+                            .update(cx, |app, cx| {
+                                app.handle_os_media_command(other, cx);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(action) = tray_rx.recv().await {
+                match action {
+                    TrayAction::ShowWindow => {
+                        let _ = main_window_handle.update(cx, |_, window, cx| {
+                            window.activate_window();
+                            cx.activate(true);
+                        });
+                    }
+                    TrayAction::ToggleMiniPlayer => {
+                        if this
+                            .update(cx, |app, cx| app.toggle_mini_player(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    TrayAction::TogglePlayPause => {
+                        if this
+                            .update(cx, |app, cx| app.toggle_play_pause(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    TrayAction::Skip => {
+                        if this
+                            .update(cx, |app, cx| {
+                                app.skip_track();
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    TrayAction::ToggleMute => {
+                        if this.update(cx, |app, cx| app.toggle_mute(cx)).is_err() {
+                            break;
+                        }
+                    }
+                    TrayAction::Quit => {
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+
         let audio_snapshot = audio.snapshot();
         let discord_status = discord.status();
         let last_nonzero_volume = if config.volume > 0 {
@@ -561,12 +744,28 @@ impl TwirDesktopApp {
             theme::TWIR_LOGO_SVG.to_vec(),
         ));
 
+        let prev_seen_version = config.last_seen_version.trim().to_owned();
+        if prev_seen_version.is_empty() {
+            config.last_seen_version = APP_VERSION.to_owned();
+            let _ = store.save_config(&config);
+        }
+
         let mut app = Self {
             store,
             rt,
             config,
             api,
             audio,
+            ducking,
+            obs,
+            obs_snapshot,
+            system_now_playing,
+            system_media_track,
+            os_media,
+            _tray: tray,
+            minimize_to_tray_flag,
+            history,
+            mini_player_window: None,
             overlay,
             discord,
             hotkeys,
@@ -629,6 +828,13 @@ impl TwirDesktopApp {
             update_status: UpdateStatus::Idle,
             ytdlp_installing: false,
             cookies_help_open: false,
+            cookies_probing: false,
+            cookies_probe_report: None,
+            brb_busy: false,
+            whats_new_open: false,
+            whats_new_title: String::new(),
+            whats_new_entries: Vec::new(),
+            whats_new_loading: false,
             banner_info: None,
             banner_error: None,
             last_synced_video_id: None,
@@ -642,6 +848,9 @@ impl TwirDesktopApp {
             channel_id_input,
             platform_id_input,
             ytdlp_path_input,
+            obs_url_input,
+            obs_password_input,
+            brb_text_input,
             volume_slider,
             seek_slider,
             hotkey_inputs,
@@ -684,6 +893,17 @@ impl TwirDesktopApp {
             app.fetch_user_profile();
             app.fetch_sr_settings();
             app.trigger_background_sync();
+        }
+        if app.config.auto_check_updates {
+            app.check_velopack_updates(cx);
+        }
+        if !prev_seen_version.is_empty() && prev_seen_version != APP_VERSION {
+            app.fetch_release_notes_range(
+                prev_seen_version,
+                Some(APP_VERSION.to_owned()),
+                format!("What's New in v{APP_VERSION}"),
+                true,
+            );
         }
         app
     }
@@ -822,9 +1042,11 @@ impl TwirDesktopApp {
                 }
                 self.ensure_current_thumbnail();
                 self.ensure_current_lyrics();
+                self.record_current_track_in_history();
                 self.reconcile_local_audio();
                 self.prefetch_upcoming_track();
                 self.reconcile_discord_presence();
+                self.sync_os_media_controls();
                 self.sync_overlay_state();
             }
             BgEvent::PlaybackLeaseUpdated { lease, supported } => {
@@ -926,7 +1148,69 @@ impl TwirDesktopApp {
                     }
                 }
             }
+            BgEvent::CookiesProbed(res) => {
+                self.cookies_probing = false;
+                match res {
+                    Ok(report) => {
+                        if let Some(source) = report.working_source.clone() {
+                            self.config.youtube_cookies_browser = source.clone();
+                            let _ = self.store.save_config(&self.config);
+                            self.audio.set_cookies_browser(source);
+                            self.banner_error = None;
+                            self.banner_info = Some(report.summary.clone());
+                        } else {
+                            self.banner_info = None;
+                            self.banner_error = Some(report.summary.clone());
+                        }
+                        self.cookies_probe_report = Some(report);
+                    }
+                    Err(err) => {
+                        self.banner_error = Some(format!("YouTube cookies probe failed: {err}"));
+                    }
+                }
+            }
+            BgEvent::ReleaseNotesLoaded {
+                title,
+                entries,
+                open_modal,
+            } => {
+                self.whats_new_loading = false;
+                self.whats_new_title = title;
+                self.whats_new_entries = entries;
+                if open_modal && !self.whats_new_entries.is_empty() {
+                    self.whats_new_open = true;
+                }
+            }
+            BgEvent::BrbActionFinished(res) => {
+                self.brb_busy = false;
+                match res {
+                    Ok(msg) => {
+                        self.banner_error = None;
+                        self.banner_info = Some(msg);
+                    }
+                    Err(err) => {
+                        self.banner_error = Some(err);
+                    }
+                }
+            }
+            BgEvent::ReorderResult(res) => {
+                if let Err(err) = res {
+                    self.banner_error = Some(format!("Reorder failed: {err}"));
+                }
+                self.trigger_background_sync();
+            }
             BgEvent::UpdateStatus(status) => {
+                if let UpdateStatus::Available {
+                    ref target_version, ..
+                } = status
+                {
+                    self.fetch_release_notes_range(
+                        APP_VERSION.to_owned(),
+                        Some(target_version.clone()),
+                        format!("What's New (v{APP_VERSION} -> v{target_version})"),
+                        false,
+                    );
+                }
                 self.update_status = status;
             }
             BgEvent::RequestImmediateSync => {
@@ -1644,14 +1928,40 @@ impl TwirDesktopApp {
         }
 
         let sr_track = self.build_sr_presence_track();
+        let sys_track = self.build_system_media_presence_track();
         let np_track = self.build_now_playing_presence_track();
 
         let selected = match self.config.presence_source {
-            PresenceSource::Auto => sr_track.or(np_track),
+            PresenceSource::Auto => sr_track.or(sys_track).or(np_track),
             PresenceSource::SongRequests => sr_track,
+            PresenceSource::SystemMedia => sys_track,
             PresenceSource::NowPlaying => np_track,
         };
         self.discord.set_track(selected);
+    }
+
+    fn build_system_media_presence_track(&self) -> Option<PresenceTrack> {
+        if !self.config.system_now_playing_enabled {
+            return None;
+        }
+        let track = self.system_media_track.as_ref()?;
+        if !track.is_playing || track.title.trim().is_empty() {
+            return None;
+        }
+        let subtitle = if track.artist.trim().is_empty() {
+            track.source_app.clone()
+        } else {
+            format!("{} · {}", track.artist, track.source_app)
+        };
+        Some(PresenceTrack {
+            title: track.title.clone(),
+            subtitle,
+            cover_url: track.cover_url.clone(),
+            cover_tooltip: format!("Playing in {}", track.source_app),
+            track_url: None,
+            position_ms: None,
+            duration_ms: None,
+        })
     }
 
     fn build_sr_presence_track(&self) -> Option<PresenceTrack> {
@@ -2163,6 +2473,21 @@ impl TwirDesktopApp {
                     self.fetch_sr_settings();
                 }
             }
+            HotkeyAction::BrbStart => {
+                self.start_brb_timer(self.config.brb_default_minutes, cx);
+            }
+            HotkeyAction::BrbStop => {
+                self.stop_brb_timer(cx);
+            }
+            HotkeyAction::VolumePresetGame => {
+                self.apply_volume_preset(true, cx);
+            }
+            HotkeyAction::VolumePresetChat => {
+                self.apply_volume_preset(false, cx);
+            }
+            HotkeyAction::ToggleMiniPlayer => {
+                self.toggle_mini_player(cx);
+            }
         }
     }
 
@@ -2449,6 +2774,30 @@ impl TwirDesktopApp {
             .unwrap_or_default();
 
         let (active_lyric, next_lyric) = self.current_synced_lyric_pair();
+
+        if current.is_none()
+            && self.config.system_now_playing_enabled
+            && let Some(sys) = self.system_media_track.as_ref().filter(|t| t.is_playing)
+        {
+            self.overlay.update_state(OverlayMetadata {
+                video_id: None,
+                title: sys.title.clone(),
+                requester: if sys.artist.is_empty() {
+                    sys.source_app.clone()
+                } else {
+                    format!("{} · {}", sys.artist, sys.source_app)
+                },
+                duration_seconds: 0,
+                position_seconds: 0.0,
+                is_playing: true,
+                has_video: false,
+                thumbnail_url: sys.cover_url.clone(),
+                active_lyric: None,
+                next_lyric: None,
+                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            return;
+        }
 
         self.overlay.update_state(OverlayMetadata {
             video_id,
@@ -2953,6 +3302,12 @@ impl TwirDesktopApp {
                                 NavTab::SongRequests,
                             ))
                             .child(nav_item(
+                                "nav-stream",
+                                "tv",
+                                "Stream & OBS",
+                                NavTab::StreamControls,
+                            ))
+                            .child(nav_item(
                                 "nav-hotkeys",
                                 "keyboard",
                                 "Hotkeys",
@@ -2964,12 +3319,31 @@ impl TwirDesktopApp {
                                 "Discord RPC",
                                 NavTab::DiscordRpc,
                             ))
-                            .child(nav_item(
-                                "nav-app",
-                                "settings",
-                                "Settings",
-                                NavTab::AppSettings,
-                            )),
+                            .child(
+                                nav_item("nav-app", "settings", "Settings", NavTab::AppSettings)
+                                    .children(
+                                        (!icon_only)
+                                            .then(|| {
+                                                matches!(
+                                                    self.update_status,
+                                                    UpdateStatus::Available { .. }
+                                                )
+                                                .then(|| {
+                                                    div()
+                                                        .ml_auto()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(theme::RADIUS_SM)
+                                                        .bg(theme::status_success_bg())
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::status_success_text())
+                                                        .child("NEW")
+                                                })
+                                            })
+                                            .flatten(),
+                                    ),
+                            ),
                     ),
             )
             // Sidebar Footer (exact BetaSidebarFooter px-3 pt-2.5 pb-3 border-t)
@@ -3039,12 +3413,42 @@ impl TwirDesktopApp {
                     }))
                     .child(profile_card)
                     .children((!icon_only).then(|| {
+                        let has_update =
+                            matches!(self.update_status, UpdateStatus::Available { .. });
                         div()
+                            .id("sidebar-version-whats-new")
                             .px_1()
-                            .font_family(theme::mono_font())
-                            .text_xs()
-                            .text_color(theme::ink_muted())
-                            .child(format!("v{APP_VERSION}"))
+                            .py_0p5()
+                            .rounded(theme::RADIUS_SM)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_whats_new_modal(cx);
+                            }))
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .child(format!("v{APP_VERSION}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if has_update {
+                                        theme::status_success_text()
+                                    } else {
+                                        theme::ink_muted()
+                                    })
+                                    .child(if has_update {
+                                        "Update available"
+                                    } else {
+                                        "What's New"
+                                    }),
+                            )
                     })),
             )
     }
@@ -3461,12 +3865,14 @@ impl Render for TwirDesktopApp {
 
         let page: AnyElement = match self.active_tab {
             NavTab::SongRequests => self.render_song_requests_page(cx).into_any_element(),
+            NavTab::StreamControls => self.render_stream_view(cx).into_any_element(),
             NavTab::Hotkeys => self.render_hotkeys_view(cx).into_any_element(),
             NavTab::DiscordRpc => self.render_discord_view(cx).into_any_element(),
             NavTab::AppSettings => self.render_app_settings_view(cx).into_any_element(),
         };
 
         div()
+            .relative()
             .size_full()
             .font_family(theme::ui_font())
             .flex()
@@ -3497,5 +3903,870 @@ impl Render for TwirDesktopApp {
                 self.signed_in
                     .then(|| self.render_player_dock(viewport_width, cx)),
             )
+            .children(self.whats_new_open.then(|| self.render_whats_new_modal(cx)))
+    }
+}
+
+impl TwirDesktopApp {
+    pub(crate) fn current_title(&self) -> Option<String> {
+        self.remote_playback
+            .as_ref()
+            .map(|p| p.title.clone())
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        self.remote_playback.as_ref().is_some_and(|p| p.is_playing)
+    }
+
+    pub(crate) fn effective_volume(&self) -> u8 {
+        self.config.volume
+    }
+
+    pub(crate) fn current_duration_secs(&self) -> Option<i64> {
+        let secs = self.current_track_duration_secs();
+        (secs > 0).then_some(secs)
+    }
+
+    pub(crate) fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        if !self.signed_in {
+            return;
+        }
+        let is_playing = self.remote_playback.as_ref().is_some_and(|p| p.is_playing);
+        if is_playing {
+            if let Some(remote) = self.remote_playback.as_mut() {
+                remote.is_playing = false;
+            }
+            self.pause_playback();
+        } else if let Some(vid) = self
+            .remote_playback
+            .as_ref()
+            .map(|p| p.video_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.queue.first().map(|q| q.id.clone()))
+        {
+            if let Some(remote) = self.remote_playback.as_mut()
+                && remote.video_id == vid
+            {
+                remote.is_playing = true;
+            }
+            self.play_video(vid);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn adjust_volume_by(&mut self, delta: i16, cx: &mut Context<Self>) {
+        let next = (i16::from(self.config.volume) + delta).clamp(0, 100) as u8;
+        self.volume_slider_dirty = true;
+        self.on_volume_changed(next, cx);
+    }
+
+    fn handle_os_media_command(&mut self, cmd: OsMediaCommand, cx: &mut Context<Self>) {
+        if !self.signed_in {
+            return;
+        }
+        match cmd {
+            OsMediaCommand::Toggle => self.toggle_play_pause(cx),
+            OsMediaCommand::Play => {
+                if !self.is_playing() {
+                    self.toggle_play_pause(cx);
+                }
+            }
+            OsMediaCommand::Pause | OsMediaCommand::Stop => {
+                if self.is_playing() {
+                    self.toggle_play_pause(cx);
+                }
+            }
+            OsMediaCommand::Next => {
+                self.skip_track();
+                cx.notify();
+            }
+            OsMediaCommand::Raise | OsMediaCommand::Quit => {}
+        }
+    }
+
+    fn sync_os_media_controls(&mut self) {
+        let published = self
+            .remote_playback
+            .as_ref()
+            .filter(|p| !p.video_id.is_empty() && !p.title.trim().is_empty())
+            .map(|p| {
+                let queued = self.queue.iter().find(|item| item.id == p.video_id);
+                let artist = queued
+                    .map(|q| {
+                        if q.ordered_by_display_name.is_empty() {
+                            format!("Requested by {}", q.ordered_by_name)
+                        } else {
+                            format!("Requested by {}", q.ordered_by_display_name)
+                        }
+                    })
+                    .unwrap_or_else(|| "Twir Song Requests".to_owned());
+                let duration_secs = queued
+                    .map(|q| q.duration_seconds)
+                    .filter(|&d| d > 0)
+                    .map(|d| d as u64);
+                PublishedOsMedia {
+                    title: p.title.clone(),
+                    artist,
+                    cover_url: Some(format!(
+                        "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                        p.video_id
+                    )),
+                    duration_secs,
+                    is_playing: p.is_playing,
+                }
+            });
+        self.os_media.update(published);
+    }
+
+    fn record_current_track_in_history(&mut self) {
+        let Some(remote) = self.remote_playback.as_ref() else {
+            return;
+        };
+        if !remote.is_playing || remote.video_id.is_empty() || remote.title.trim().is_empty() {
+            return;
+        }
+        let queued = self.queue.iter().find(|item| item.id == remote.video_id);
+        let requester = queued
+            .map(|q| {
+                if q.ordered_by_display_name.is_empty() {
+                    q.ordered_by_name.clone()
+                } else {
+                    q.ordered_by_display_name.clone()
+                }
+            })
+            .unwrap_or_else(|| "Fallback playlist".to_owned());
+        let duration_seconds = queued.map(|q| q.duration_seconds).unwrap_or(0);
+        self.history.record(
+            remote.video_id.clone(),
+            remote.title.clone(),
+            requester,
+            duration_seconds,
+        );
+    }
+
+    pub(crate) fn toggle_mini_player(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.mini_player_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+            cx.notify();
+            return;
+        }
+
+        let app_entity = cx.entity();
+        let bounds = Bounds::centered(
+            None,
+            size(px(MINI_PLAYER_WIDTH), px(MINI_PLAYER_HEIGHT)),
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: false,
+            app_owns_titlebar_drag: true,
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        };
+        match cx.open_window(options, move |_window, cx| {
+            cx.new(|cx| MiniPlayerView::new(app_entity.clone(), cx))
+        }) {
+            Ok(handle) => {
+                self.mini_player_window = Some(handle);
+            }
+            Err(err) => {
+                self.banner_error = Some(format!("Could not open Mini-Player: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_audio_normalize(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.audio_normalize = enabled;
+        let _ = self.store.save_config(&self.config);
+        self.audio.set_normalize(enabled);
+        self.banner_error = None;
+        self.banner_info = Some(if enabled {
+            "Loudness normalization enabled (applies from the next track or seek).".to_owned()
+        } else {
+            "Loudness normalization disabled.".to_owned()
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_ducking(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.auto_ducking_enabled = enabled;
+        let _ = self.store.save_config(&self.config);
+        self.ducking.configure(DuckingConfig {
+            enabled,
+            threshold: self.config.auto_ducking_threshold,
+            duck_percent: self.config.auto_ducking_level,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_auto_ducking_level(&mut self, level: u8, cx: &mut Context<Self>) {
+        self.config.auto_ducking_level = level.clamp(10, 90);
+        let _ = self.store.save_config(&self.config);
+        self.ducking.configure(DuckingConfig {
+            enabled: self.config.auto_ducking_enabled,
+            threshold: self.config.auto_ducking_threshold,
+            duck_percent: self.config.auto_ducking_level,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_launch_at_login(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match autostart::set_launch_at_login(enabled) {
+            Ok(()) => {
+                self.config.launch_at_login = enabled;
+                let _ = self.store.save_config(&self.config);
+                self.banner_error = None;
+                self.banner_info = Some(if enabled {
+                    "Twir Desktop will now launch at login.".to_owned()
+                } else {
+                    "Launch at login disabled.".to_owned()
+                });
+            }
+            Err(err) => {
+                self.banner_error = Some(format!("Could not update Launch at Login: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.minimize_to_tray = enabled;
+        self.minimize_to_tray_flag.store(enabled, Ordering::Relaxed);
+        let _ = self.store.save_config(&self.config);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.auto_check_updates = enabled;
+        let _ = self.store.save_config(&self.config);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_system_now_playing(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.system_now_playing_enabled = enabled;
+        let _ = self.store.save_config(&self.config);
+        self.system_now_playing.set_enabled(enabled);
+        if !enabled {
+            self.system_media_track = None;
+        }
+        self.reconcile_discord_presence();
+        cx.notify();
+    }
+
+    pub(crate) fn probe_youtube_cookies_action(&mut self, cx: &mut Context<Self>) {
+        if self.cookies_probing {
+            return;
+        }
+        self.cookies_probing = true;
+        self.banner_error = None;
+        self.banner_info =
+            Some("Testing saved cookies and installed browsers with yt-dlp…".to_owned());
+        let ytdlp_override = self.config.ytdlp_path.clone();
+        let bin_dir = self.store.bin_dir();
+        let cookies_file = self.store.youtube_cookies_path();
+        let tx = self.bg_tx.clone();
+        cx.notify();
+
+        self.rt.spawn(async move {
+            let res = probe_youtube_cookies(&ytdlp_override, &bin_dir, &cookies_file)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BgEvent::CookiesProbed(res));
+        });
+    }
+
+    pub(crate) fn toggle_obs_ws_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.obs_ws_enabled = enabled;
+        let _ = self.store.save_config(&self.config);
+        self.obs.configure(ObsConfig {
+            enabled,
+            url: self.config.obs_ws_url.clone(),
+            password: self.config.obs_ws_password.clone(),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn save_obs_ws_settings(&mut self, cx: &mut Context<Self>) {
+        let url = self.obs_url_input.read(cx).value().trim().to_owned();
+        let password = self.obs_password_input.read(cx).value().to_string();
+        self.config.obs_ws_url = if url.is_empty() {
+            "ws://127.0.0.1:4455".to_owned()
+        } else {
+            url
+        };
+        self.config.obs_ws_password = password;
+        self.config.obs_ws_enabled = true;
+        let _ = self.store.save_config(&self.config);
+        self.obs.configure(ObsConfig {
+            enabled: true,
+            url: self.config.obs_ws_url.clone(),
+            password: self.config.obs_ws_password.clone(),
+        });
+        self.banner_error = None;
+        self.banner_info = Some(format!(
+            "Connecting to OBS WebSocket at {}…",
+            self.config.obs_ws_url
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn obs_switch_scene(&mut self, scene: String, cx: &mut Context<Self>) {
+        self.obs.set_scene(scene);
+        cx.notify();
+    }
+
+    pub(crate) fn obs_toggle_input_mute(&mut self, input_name: String, cx: &mut Context<Self>) {
+        self.obs.toggle_input_mute(input_name);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_volume_preset(&mut self, is_game: bool, cx: &mut Context<Self>) {
+        let target = if is_game {
+            self.config.volume_preset_game
+        } else {
+            self.config.volume_preset_chat
+        };
+        self.volume_slider_dirty = true;
+        self.on_volume_changed(target.min(100), cx);
+    }
+
+    pub(crate) fn nudge_volume_preset(
+        &mut self,
+        is_game: bool,
+        delta: i16,
+        cx: &mut Context<Self>,
+    ) {
+        let field = if is_game {
+            &mut self.config.volume_preset_game
+        } else {
+            &mut self.config.volume_preset_chat
+        };
+        *field = (i16::from(*field) + delta).clamp(0, 100) as u8;
+        let _ = self.store.save_config(&self.config);
+        cx.notify();
+    }
+
+    pub(crate) fn set_brb_default_minutes(&mut self, minutes: i32, cx: &mut Context<Self>) {
+        self.config.brb_default_minutes = minutes.clamp(1, 720);
+        let _ = self.store.save_config(&self.config);
+        cx.notify();
+    }
+
+    pub(crate) fn start_brb_timer(&mut self, minutes: i32, cx: &mut Context<Self>) {
+        if !self.signed_in || self.brb_busy {
+            return;
+        }
+        let text = self.brb_text_input.read(cx).value().trim().to_owned();
+        let text_opt = (!text.is_empty()).then_some(text);
+        self.brb_busy = true;
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        cx.notify();
+
+        self.rt.spawn(async move {
+            let res = api
+                .overlays_brb_start(minutes, text_opt)
+                .await
+                .map(|()| format!("Started {minutes}m Be Right Back overlay timer."))
+                .map_err(|err| format!("Failed to start BRB timer: {err}"));
+            let _ = tx.send(BgEvent::BrbActionFinished(res));
+        });
+    }
+
+    pub(crate) fn stop_brb_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.signed_in || self.brb_busy {
+            return;
+        }
+        self.brb_busy = true;
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        cx.notify();
+
+        self.rt.spawn(async move {
+            let res = api
+                .overlays_brb_stop()
+                .await
+                .map(|()| "Stopped Be Right Back overlay timer.".to_owned())
+                .map_err(|err| format!("Failed to stop BRB timer: {err}"));
+            let _ = tx.send(BgEvent::BrbActionFinished(res));
+        });
+    }
+
+    pub(crate) fn reorder_queue_item(
+        &mut self,
+        from_idx: usize,
+        to_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if from_idx == to_idx || from_idx >= self.queue.len() || to_idx >= self.queue.len() {
+            return;
+        }
+        let item = self.queue.remove(from_idx);
+        self.queue.insert(to_idx, item);
+        let video_ids: Vec<String> = self.queue.iter().map(|q| q.id.clone()).collect();
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        cx.notify();
+
+        self.rt.spawn(async move {
+            let res = api
+                .song_requests_reorder(&video_ids)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BgEvent::ReorderResult(res));
+        });
+    }
+
+    pub(crate) fn reorder_fallback_playlist_item(
+        &mut self,
+        from_idx: usize,
+        to_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.fallback_playlist.as_mut() else {
+            return;
+        };
+        if from_idx == to_idx || from_idx >= view.items.len() || to_idx >= view.items.len() {
+            return;
+        }
+        let item = view.items.remove(from_idx);
+        view.items.insert(to_idx, item);
+        let item_ids: Vec<Uuid> = view.items.iter().map(|i| i.id).collect();
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        cx.notify();
+
+        self.rt.spawn(async move {
+            let res = api
+                .song_requests_playlist_reorder(&item_ids)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BgEvent::FallbackPlaylistMutated {
+                info: None,
+                error: res
+                    .err()
+                    .map(|e| format!("Failed to reorder playlist: {e}")),
+            });
+        });
+    }
+
+    pub(crate) fn add_history_track_to_playlist(
+        &mut self,
+        video_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.signed_in {
+            return;
+        }
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            let queries = vec![format!("https://youtu.be/{video_id}")];
+            match api.song_requests_playlist_add(&queries, &[]).await {
+                Ok(_) => {
+                    let _ = tx.send(BgEvent::FallbackPlaylistMutated {
+                        info: Some(format!("Added \"{title}\" to fallback playlist.")),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BgEvent::ActionError(format!(
+                        "Could not add track to fallback playlist: {err}"
+                    )));
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn ban_history_track(
+        &mut self,
+        video_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut settings) = self.sr_settings.clone() else {
+            self.banner_error = Some("Song Requests settings are still loading.".to_owned());
+            self.fetch_sr_settings();
+            cx.notify();
+            return;
+        };
+        if !settings
+            .deny_list
+            .songs
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&video_id))
+        {
+            settings.deny_list.songs.push(video_id);
+        }
+        self.sr_settings = Some(settings.clone());
+        let api = self.api.clone();
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            let res = api
+                .update_song_requests_settings(&settings)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::SrSettingsSaved(res));
+        });
+        self.banner_error = None;
+        self.banner_info = Some(format!("Banned \"{title}\" in Song Requests deny list."));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_track_history(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.history.clear() {
+            self.banner_error = Some(format!("Failed to clear history: {err}"));
+        } else {
+            self.banner_error = None;
+            self.banner_info = Some("Cleared local track history.".to_owned());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_whats_new_modal(&mut self, cx: &mut Context<Self>) {
+        self.whats_new_open = true;
+        if self.whats_new_entries.is_empty() && !self.whats_new_loading {
+            let (since, max, title) = match &self.update_status {
+                UpdateStatus::Available { target_version, .. } => (
+                    APP_VERSION.to_owned(),
+                    Some(target_version.clone()),
+                    format!("What's New (v{APP_VERSION} -> v{target_version})"),
+                ),
+                _ => (
+                    "0.0.0".to_owned(),
+                    Some(APP_VERSION.to_owned()),
+                    format!("Release History (up to v{APP_VERSION})"),
+                ),
+            };
+            self.fetch_release_notes_range(since, max, title, true);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_whats_new_modal(&mut self, cx: &mut Context<Self>) {
+        self.whats_new_open = false;
+        if self.config.last_seen_version != APP_VERSION {
+            self.config.last_seen_version = APP_VERSION.to_owned();
+            let _ = self.store.save_config(&self.config);
+        }
+        cx.notify();
+    }
+
+    fn fetch_release_notes_range(
+        &mut self,
+        since_version: String,
+        max_version: Option<String>,
+        title: String,
+        open_modal: bool,
+    ) {
+        self.whats_new_loading = true;
+        let tx = self.bg_tx.clone();
+        self.rt.spawn(async move {
+            let entries =
+                updater::fetch_missed_release_notes(&since_version, max_version.as_deref())
+                    .await
+                    .unwrap_or_default();
+            let _ = tx.send(BgEvent::ReleaseNotesLoaded {
+                title,
+                entries,
+                open_modal,
+            });
+        });
+    }
+
+    fn render_whats_new_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let update_available = matches!(self.update_status, UpdateStatus::Available { .. });
+        let modal_title = if self.whats_new_title.is_empty() {
+            format!("What's New in Twir Desktop v{APP_VERSION}")
+        } else {
+            self.whats_new_title.clone()
+        };
+
+        let body: AnyElement = if self.whats_new_loading {
+            div()
+                .py_8()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme::ink_muted())
+                .child("Loading release notes from GitHub…")
+                .into_any_element()
+        } else if self.whats_new_entries.is_empty() {
+            div()
+                .py_8()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(theme::ink_muted())
+                .child("No release notes found for this version range.")
+                .into_any_element()
+        } else {
+            let mut list = div().flex().flex_col().gap_4();
+            for entry in &self.whats_new_entries {
+                let open_url = entry.html_url.clone();
+                let mut lines_col = div().flex().flex_col().gap_1();
+                for line in entry.notes.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(heading) = trimmed.strip_prefix("### ") {
+                        lines_col = lines_col.child(
+                            div()
+                                .pt_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_primary())
+                                .child(heading.to_owned()),
+                        );
+                    } else if let Some(heading) = trimmed.strip_prefix("## ") {
+                        lines_col = lines_col.child(
+                            div()
+                                .pt_1p5()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_primary())
+                                .child(heading.to_owned()),
+                        );
+                    } else {
+                        lines_col = lines_col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::ink_secondary())
+                                .child(trimmed.to_owned()),
+                        );
+                    }
+                }
+
+                list = list.child(
+                    div()
+                        .w_full()
+                        .p_3p5()
+                        .rounded(theme::RADIUS_MD)
+                        .bg(theme::bg_muted())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(pill_badge(
+                                            format!("v{}", entry.version),
+                                            BadgeTone::Accent,
+                                            false,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::ink_primary())
+                                                .child(entry.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .children((!entry.published_at.is_empty()).then(|| {
+                                            div()
+                                                .font_family(theme::mono_font())
+                                                .text_xs()
+                                                .text_color(theme::ink_muted())
+                                                .child(entry.published_at.clone())
+                                        }))
+                                        .child(action_btn_sm(
+                                            SharedString::from(format!(
+                                                "whats-new-open-{}",
+                                                entry.tag_name
+                                            )),
+                                            BtnVariant::Ghost,
+                                            Some("external-link"),
+                                            "GitHub",
+                                            cx.listener(move |_, _, _, _| {
+                                                let _ = open::that(&open_url);
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(lines_col),
+                );
+            }
+            list.into_any_element()
+        };
+
+        div()
+            .id("whats-new-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(Hsla::from(rgb(0x000000)).opacity(0.68))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dismiss_whats_new_modal(cx);
+            }))
+            .child(
+                div()
+                    .id("whats-new-dialog")
+                    .w(px(620.))
+                    .max_w_full()
+                    .max_h(px(560.))
+                    .rounded(theme::RADIUS_LG)
+                    .bg(theme::bg_rail())
+                    .border_1()
+                    .border_color(theme::border_popover())
+                    .shadow(theme::media_shadow())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px_5()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(lucide("sparkles", 18., theme::primary_soft_text()))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::ink_primary())
+                                            .child(modal_title),
+                                    ),
+                            )
+                            .child(icon_btn(
+                                "whats-new-close-x",
+                                "x",
+                                28.,
+                                15.,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismiss_whats_new_modal(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("whats-new-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p_5()
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .px_5()
+                            .py_3p5()
+                            .border_t_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::ink_muted())
+                                    .child(format!(
+                                        "{} release(s) included",
+                                        self.whats_new_entries.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(update_available.then(|| {
+                                        action_btn(
+                                            "whats-new-download-update",
+                                            BtnVariant::Primary,
+                                            Some("download"),
+                                            "Download & Restart",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.whats_new_open = false;
+                                                this.apply_velopack_update(cx);
+                                            }),
+                                        )
+                                    }))
+                                    .child(action_btn(
+                                        "whats-new-got-it",
+                                        if update_available {
+                                            BtnVariant::Secondary
+                                        } else {
+                                            BtnVariant::Primary
+                                        },
+                                        Some("check"),
+                                        "Got it",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dismiss_whats_new_modal(cx);
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+    }
+}
+
+pub(crate) fn format_duration(secs: i64) -> String {
+    let s = secs.max(0);
+    let hours = s / 3600;
+    let mins = (s % 3600) / 60;
+    let rem = s % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{rem:02}")
+    } else {
+        format!("{mins}:{rem:02}")
+    }
+}
+
+fn extract_platform_hwnd(_window: &Window) -> Option<*mut std::ffi::c_void> {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        if let Ok(handle) = _window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            return Some(win32.hwnd.get() as *mut std::ffi::c_void);
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
