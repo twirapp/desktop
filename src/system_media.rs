@@ -250,6 +250,7 @@ async fn poll_system_media() -> Option<SystemNowPlayingTrack> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let ps_script = r#"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
 Function Await($WinRtTask, $ResultType) {

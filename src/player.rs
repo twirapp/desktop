@@ -1679,6 +1679,9 @@ pub async fn probe_youtube_cookies(
             "8",
         ]);
         apply_ytdlp_cookies_args(&mut cmd, source, cookies_file);
+        if let Some(deno) = locate_bundled_deno() {
+            cmd.args(["--js-runtimes", &format!("deno:{}", deno.display())]);
+        }
         cmd.arg("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

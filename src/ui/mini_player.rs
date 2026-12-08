@@ -1,100 +1,88 @@
 //! Always-on-top compact floating Mini-Player window.
 
-use gpui_kit::*;
+use std::sync::Arc;
 
+use gpui_kit::*;
+use tokio::sync::watch;
+
+use super::TwirDesktopApp;
 use super::components::{icon_btn, lucide};
-use super::lyrics_view::LyricsLoadState;
 use super::theme::{self, RADIUS_LG, RADIUS_MD, RADIUS_SM};
-use super::{TwirDesktopApp, format_duration};
 
 pub const MINI_PLAYER_WIDTH: f32 = 392.;
 pub const MINI_PLAYER_HEIGHT: f32 = 104.;
 
+/// Lock-free UI snapshot pushed from [`TwirDesktopApp`] so [`MiniPlayerView::render`]
+/// never re-entrantly reads the parent entity during window creation or updates.
+#[derive(Clone)]
+pub struct MiniPlayerSnapshot {
+    pub title: String,
+    pub subtitle: String,
+    pub is_playing: bool,
+    pub volume: u8,
+    pub thumb_image: Option<Arc<Image>>,
+    pub progress_ratio: f32,
+    pub time_label: String,
+    pub lyric_line: Option<String>,
+    pub ducking_active: bool,
+}
+
+impl Default for MiniPlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            title: "Nothing playing".to_owned(),
+            subtitle: "Twir Song Requests".to_owned(),
+            is_playing: false,
+            volume: 50,
+            thumb_image: None,
+            progress_ratio: 0.0,
+            time_label: String::new(),
+            lyric_line: None,
+            ducking_active: false,
+        }
+    }
+}
+
 /// Floating always-on-top Mini-Player view synchronized with [`TwirDesktopApp`].
 pub struct MiniPlayerView {
     app: WeakEntity<TwirDesktopApp>,
+    snapshot_rx: watch::Receiver<MiniPlayerSnapshot>,
     _subscription: Subscription,
 }
 
 impl MiniPlayerView {
-    pub fn new(app: Entity<TwirDesktopApp>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        app: Entity<TwirDesktopApp>,
+        snapshot_rx: watch::Receiver<MiniPlayerSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let subscription = cx.observe(&app, |_, _, cx| {
             cx.notify();
         });
         Self {
             app: app.downgrade(),
+            snapshot_rx,
             _subscription: subscription,
         }
     }
 }
 
 impl Render for MiniPlayerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(app_entity) = self.app.upgrade() else {
-            return div().size_full().bg(theme::bg_rail()).into_any_element();
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = self.snapshot_rx.borrow().clone();
+        let play_icon = if snap.is_playing { "pause" } else { "play" };
+        let vol_icon = if snap.volume == 0 {
+            "volume-x"
+        } else {
+            "volume-2"
         };
-
-        let (
-            title,
-            subtitle,
-            is_playing,
-            volume,
-            thumb_image,
-            progress_ratio,
-            time_label,
-            lyric_line,
-            ducking_active,
-        ) = {
-            let app = app_entity.read(cx);
-            let title = app
-                .current_title()
-                .unwrap_or_else(|| "Nothing playing".to_owned());
-            let is_playing = app.is_playing();
-            let volume = app.effective_volume();
-            let thumb = app.thumb_image.clone();
-            let pos = app.live_playback_position_secs();
-            let dur = app.current_duration_secs();
-            let ratio = dur
-                .filter(|&d| d > 0)
-                .map(|d| (pos / d as f64).clamp(0.0, 1.0) as f32)
-                .unwrap_or(0.0);
-            let time_label = match dur {
-                Some(d) if d > 0 => format!(
-                    "{} / {}",
-                    format_duration(pos.round().max(0.0) as i64),
-                    format_duration(d)
-                ),
-                _ => String::new(),
-            };
-            let lyric_line = match &app.lyrics_state {
-                LyricsLoadState::Loaded { track, .. } if track.has_synced() => {
-                    crate::lyrics::active_line_index(&track.synced, pos + app.lyrics_offset_secs)
-                        .and_then(|idx| track.synced.get(idx))
-                        .map(|line| line.text.clone())
-                        .filter(|s| !s.trim().is_empty())
-                }
-                _ => None,
-            };
-            let subtitle = app
-                .queue
-                .first()
-                .map(|q| format!("Requested by {}", q.ordered_by_display_name))
-                .unwrap_or_else(|| "Twir Song Requests".to_owned());
-            let ducking = app.ducking.state().is_ducking();
-            (
-                title, subtitle, is_playing, volume, thumb, ratio, time_label, lyric_line, ducking,
-            )
-        };
-
-        let play_icon = if is_playing { "pause" } else { "play" };
-        let vol_icon = if volume == 0 { "volume-x" } else { "volume-2" };
 
         let weak_play = self.app.clone();
         let weak_skip = self.app.clone();
         let weak_mute = self.app.clone();
         let weak_vol_down = self.app.clone();
         let weak_vol_up = self.app.clone();
-        let weak_focus = self.app.clone();
+        let weak_close = self.app.clone();
 
         div()
             .id("mini-player-root")
@@ -131,7 +119,7 @@ impl Render for MiniPlayerView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(match thumb_image {
+                            .child(match snap.thumb_image {
                                 Some(image) => img(image)
                                     .size(px(52.))
                                     .object_fit(ObjectFit::Cover)
@@ -160,9 +148,9 @@ impl Render for MiniPlayerView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::ink_primary())
                                             .truncate()
-                                            .child(title),
+                                            .child(snap.title),
                                     )
-                                    .children(ducking_active.then(|| {
+                                    .children(snap.ducking_active.then(|| {
                                         div()
                                             .px_1p5()
                                             .py_0p5()
@@ -173,7 +161,7 @@ impl Render for MiniPlayerView {
                                             .child("MIC")
                                     })),
                             )
-                            .child(match lyric_line {
+                            .child(match snap.lyric_line {
                                 Some(line) => div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
@@ -184,7 +172,7 @@ impl Render for MiniPlayerView {
                                     .text_xs()
                                     .text_color(theme::ink_muted())
                                     .truncate()
-                                    .child(subtitle),
+                                    .child(snap.subtitle),
                             })
                             .child(
                                 div()
@@ -251,7 +239,7 @@ impl Render for MiniPlayerView {
                                                     vol_icon,
                                                     26.,
                                                     13.,
-                                                    volume == 0,
+                                                    snap.volume == 0,
                                                     move |_, _, cx| {
                                                         if let Some(app) = weak_mute.upgrade() {
                                                             app.update(cx, |this, cx| {
@@ -293,7 +281,7 @@ impl Render for MiniPlayerView {
                                                     .font_family(theme::mono_font())
                                                     .text_xs()
                                                     .text_color(theme::ink_secondary())
-                                                    .child(format!("{volume}%")),
+                                                    .child(format!("{}%", snap.volume)),
                                             )
                                             .child(
                                                 div()
@@ -325,12 +313,12 @@ impl Render for MiniPlayerView {
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .children((!time_label.is_empty()).then(|| {
+                                            .children((!snap.time_label.is_empty()).then(|| {
                                                 div()
                                                     .font_family(theme::mono_font())
                                                     .text_xs()
                                                     .text_color(theme::ink_muted())
-                                                    .child(time_label)
+                                                    .child(snap.time_label)
                                             }))
                                             .child(
                                                 icon_btn(
@@ -340,7 +328,7 @@ impl Render for MiniPlayerView {
                                                     13.,
                                                     false,
                                                     move |_, window, cx| {
-                                                        if let Some(app) = weak_focus.upgrade() {
+                                                        if let Some(app) = weak_close.upgrade() {
                                                             app.update(cx, |this, cx| {
                                                                 this.mini_player_window = None;
                                                                 cx.notify();
@@ -361,7 +349,7 @@ impl Render for MiniPlayerView {
                 div().w_full().h(px(3.)).bg(theme::bg_muted()).child(
                     div()
                         .h_full()
-                        .w(relative(progress_ratio))
+                        .w(relative(snap.progress_ratio))
                         .bg(theme::primary()),
                 ),
             )

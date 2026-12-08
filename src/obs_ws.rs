@@ -3,6 +3,7 @@
 //! Implements the obs-websocket v5 JSON protocol (Hello -> SHA256 auth Identify -> Identified,
 //! live events, scenes list, audio inputs mute/unmute, and stream status) with automatic reconnect.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -186,15 +187,10 @@ async fn run_single_obs_session(
     snap_tx: &watch::Sender<ObsSnapshot>,
     req_counter: &AtomicU64,
 ) -> SessionOutcome {
-    let mut request = match cfg.url.trim().into_client_request() {
+    let request = match cfg.url.trim().into_client_request() {
         Ok(req) => req,
         Err(err) => return SessionOutcome::Disconnected(format!("Invalid URL: {err}")),
     };
-    if let Ok(proto) = "obswebsocket.json".parse() {
-        request
-            .headers_mut()
-            .insert("Sec-WebSocket-Protocol", proto);
-    }
 
     let (mut ws, _) = match tokio::time::timeout(
         Duration::from_secs(5),
@@ -229,8 +225,7 @@ async fn run_single_obs_session(
         if !challenge.is_empty() && !salt.is_empty() {
             if cfg.password.is_empty() {
                 return SessionOutcome::Disconnected(
-                    "OBS requires a WebSocket password (set it in Settings -> OBS Bridge)"
-                        .to_owned(),
+                    "OBS requires a WebSocket password (set it in Stream & OBS)".to_owned(),
                 );
             }
             identify_data["authentication"] =
@@ -263,6 +258,8 @@ async fn run_single_obs_session(
         };
     });
 
+    let mut pending_mute_queries: HashMap<String, String> = HashMap::new();
+
     // Initial state fetch: scenes, inputs, stream status.
     send_obs_request(&mut ws, req_counter, "GetSceneList", None).await;
     send_obs_request(&mut ws, req_counter, "GetInputList", None).await;
@@ -290,12 +287,13 @@ async fn run_single_obs_session(
                         ).await;
                     }
                     ObsCmd::ToggleInputMute(input_name) => {
-                        send_obs_request(
+                        let req_id = send_obs_request(
                             &mut ws,
                             req_counter,
                             "ToggleInputMute",
                             Some(json!({ "inputName": input_name })),
                         ).await;
+                        pending_mute_queries.insert(req_id, input_name);
                     }
                     ObsCmd::Refresh => {
                         send_obs_request(&mut ws, req_counter, "GetSceneList", None).await;
@@ -309,7 +307,7 @@ async fn run_single_obs_session(
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                            handle_obs_frame(&val, &mut ws, req_counter, snap_tx).await;
+                            handle_obs_frame(&val, &mut ws, req_counter, snap_tx, &mut pending_mute_queries).await;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -360,7 +358,7 @@ async fn send_obs_request(
     counter: &AtomicU64,
     request_type: &str,
     request_data: Option<Value>,
-) {
+) -> String {
     let id = format!("twir-{}", counter.fetch_add(1, Ordering::Relaxed));
     let mut d = json!({
         "requestType": request_type,
@@ -371,6 +369,7 @@ async fn send_obs_request(
     }
     let payload = json!({ "op": OP_REQUEST, "d": d });
     let _ = ws.send(Message::Text(payload.to_string().into())).await;
+    id
 }
 
 async fn handle_obs_frame(
@@ -380,6 +379,7 @@ async fn handle_obs_frame(
     >,
     counter: &AtomicU64,
     snap_tx: &watch::Sender<ObsSnapshot>,
+    pending_mute_queries: &mut HashMap<String, String>,
 ) {
     match val["op"].as_u64() {
         Some(OP_REQUEST_RESPONSE) => {
@@ -428,7 +428,7 @@ async fn handle_obs_frame(
                                 None
                             }
                         })
-                        .take(8)
+                        .take(16)
                         .collect();
                     snap_tx.send_modify(|s| {
                         s.audio_inputs = inputs
@@ -440,21 +440,22 @@ async fn handle_obs_frame(
                             .collect();
                     });
                     for name in inputs {
-                        send_obs_request(
+                        let req_id = send_obs_request(
                             ws,
                             counter,
                             "GetInputMute",
                             Some(json!({ "inputName": name })),
                         )
                         .await;
+                        pending_mute_queries.insert(req_id, name);
                     }
                 }
-                "GetInputMute" => {
-                    // RequestResponse doesn't echo inputName, so rely on ToggleInputMute events
-                    // or match when single response arrives; also handle if OBS includes it.
-                    if let (Some(name), Some(muted)) =
-                        (resp["inputName"].as_str(), resp["inputMuted"].as_bool())
-                    {
+                "GetInputMute" | "ToggleInputMute" => {
+                    let req_id = d["requestId"].as_str().unwrap_or_default();
+                    let name = pending_mute_queries
+                        .remove(req_id)
+                        .or_else(|| resp["inputName"].as_str().map(ToOwned::to_owned));
+                    if let (Some(name), Some(muted)) = (name, resp["inputMuted"].as_bool()) {
                         snap_tx.send_modify(|s| {
                             if let Some(inp) = s.audio_inputs.iter_mut().find(|i| i.name == name) {
                                 inp.muted = muted;
@@ -534,5 +535,168 @@ mod tests {
             "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=",
         );
         assert_eq!(hash, "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=");
+    }
+
+    #[tokio::test]
+    async fn obs_bridge_authenticates_loads_scenes_and_toggles_mute() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let salt = "test-salt-123";
+        let challenge = "test-challenge-456";
+        let password = "secret";
+        let expected_auth = obs_auth_hash(password, salt, challenge);
+
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let hello = json!({
+                "op": OP_HELLO,
+                "d": {
+                    "obsWebSocketVersion": "5.5.4",
+                    "rpcVersion": 1,
+                    "authentication": { "challenge": challenge, "salt": salt }
+                }
+            });
+            let _ = ws.send(Message::Text(hello.to_string().into())).await;
+
+            // Expect Identify with matching SHA256 auth
+            let Some(Ok(Message::Text(identify_raw))) = ws.next().await else {
+                return;
+            };
+            let Ok(identify) = serde_json::from_str::<Value>(&identify_raw) else {
+                return;
+            };
+            if identify["d"]["authentication"].as_str() != Some(expected_auth.as_str()) {
+                let _ = ws.close(None).await;
+                return;
+            }
+            let identified = json!({ "op": OP_IDENTIFIED, "d": { "negotiatedRpcVersion": 1 } });
+            let _ = ws.send(Message::Text(identified.to_string().into())).await;
+
+            let mut mic_muted = true;
+            while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if msg["op"].as_u64() != Some(OP_REQUEST) {
+                    continue;
+                }
+                let req_id = msg["d"]["requestId"].as_str().unwrap_or_default();
+                let req_type = msg["d"]["requestType"].as_str().unwrap_or_default();
+                let req_data = &msg["d"]["requestData"];
+                let resp_data = match req_type {
+                    "GetSceneList" => json!({
+                        "currentProgramSceneName": "Gaming",
+                        "scenes": [
+                            { "sceneName": "BRB" },
+                            { "sceneName": "Gaming" },
+                            { "sceneName": "Just Chatting" }
+                        ]
+                    }),
+                    "GetInputList" => json!({
+                        "inputs": [
+                            { "inputName": "Mic/Aux", "inputKind": "pulse_input_capture" },
+                            { "inputName": "Desktop Audio", "inputKind": "pulse_output_capture" },
+                            { "inputName": "Webcam", "inputKind": "v4l2_input" }
+                        ]
+                    }),
+                    "GetInputMute" => {
+                        let muted = req_data["inputName"].as_str() == Some("Mic/Aux") && mic_muted;
+                        json!({ "inputMuted": muted })
+                    }
+                    "ToggleInputMute" => {
+                        mic_muted = !mic_muted;
+                        json!({ "inputMuted": mic_muted })
+                    }
+                    "SetCurrentProgramScene" => {
+                        let scene = req_data["sceneName"].as_str().unwrap_or("Gaming");
+                        let ev = json!({
+                            "op": OP_EVENT,
+                            "d": {
+                                "eventType": "CurrentProgramSceneChanged",
+                                "eventData": { "sceneName": scene }
+                            }
+                        });
+                        let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                        json!({})
+                    }
+                    "GetStreamStatus" => json!({ "outputActive": true }),
+                    "GetRecordStatus" => json!({ "outputActive": false }),
+                    _ => json!({}),
+                };
+                let resp = json!({
+                    "op": OP_REQUEST_RESPONSE,
+                    "d": {
+                        "requestType": req_type,
+                        "requestId": req_id,
+                        "requestStatus": { "result": true, "code": 100 },
+                        "responseData": resp_data
+                    }
+                });
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        });
+
+        let bridge = ObsBridgeService::spawn(
+            &tokio::runtime::Handle::current(),
+            ObsConfig {
+                enabled: true,
+                url: format!("ws://127.0.0.1:{port}"),
+                password: password.to_owned(),
+            },
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = bridge.snapshot();
+            if matches!(snap.status, ObsConnectionStatus::Connected { ref version } if version == "5.5.4")
+                && snap.scenes.len() == 3
+                && snap
+                    .audio_inputs
+                    .iter()
+                    .any(|i| i.name == "Mic/Aux" && i.muted)
+            {
+                assert_eq!(snap.scenes, vec!["Just Chatting", "Gaming", "BRB"]);
+                assert_eq!(snap.current_scene.as_deref(), Some("Gaming"));
+                assert!(snap.is_streaming);
+                assert!(!snap.is_recording);
+                assert_eq!(snap.audio_inputs.len(), 2);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for OBS sync: {snap:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        bridge.set_scene("BRB".to_owned());
+        bridge.toggle_input_mute("Mic/Aux".to_owned());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = bridge.snapshot();
+            if snap.current_scene.as_deref() == Some("BRB")
+                && snap
+                    .audio_inputs
+                    .iter()
+                    .any(|i| i.name == "Mic/Aux" && !i.muted)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for OBS mutations: {snap:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        drop(bridge);
+        let _ = server.await;
+        Ok(())
     }
 }

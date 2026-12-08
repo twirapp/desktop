@@ -29,7 +29,9 @@ use self::components::{
     BadgeTone, BtnVariant, action_btn, action_btn_sm, icon_btn, lucide, pill_badge,
 };
 use self::lyrics_view::LyricsLoadState;
-use self::mini_player::{MINI_PLAYER_HEIGHT, MINI_PLAYER_WIDTH, MiniPlayerView};
+use self::mini_player::{
+    MINI_PLAYER_HEIGHT, MINI_PLAYER_WIDTH, MiniPlayerSnapshot, MiniPlayerView,
+};
 
 use crate::autostart;
 use crate::config::{AppConfig, AppStore, CachedUserProfile, PresenceSource, StoredTokens};
@@ -84,6 +86,14 @@ pub enum SongRequestsSubTab {
     Playlist,
     History,
     Settings,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct LaunchOptions {
+    pub initial_tab: Option<NavTab>,
+    pub initial_sr_sub_tab: Option<SongRequestsSubTab>,
+    pub open_mini_player: bool,
+    pub open_whats_new: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +195,7 @@ pub struct TwirDesktopApp {
     minimize_to_tray_flag: Arc<AtomicBool>,
     pub(crate) history: TrackHistoryStore,
     pub(crate) mini_player_window: Option<WindowHandle<MiniPlayerView>>,
+    mini_player_tx: tokio::sync::watch::Sender<MiniPlayerSnapshot>,
     pub(crate) overlay: OverlayServerHandle,
     pub(crate) discord: DiscordRpcService,
     pub(crate) hotkeys: HotkeyService,
@@ -325,6 +336,7 @@ impl TwirDesktopApp {
     pub fn new(
         store: AppStore,
         rt: Arc<tokio::runtime::Runtime>,
+        launch: LaunchOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -604,6 +616,7 @@ impl TwirDesktopApp {
                         app.reconcile_discord_presence();
                     }
                     app.sync_os_media_controls();
+                    app.sync_mini_player_state();
                     app.poll_video_frame();
                     app.update_lyrics_animation();
                     app.sync_overlay_state();
@@ -766,12 +779,15 @@ impl TwirDesktopApp {
             minimize_to_tray_flag,
             history,
             mini_player_window: None,
+            mini_player_tx: tokio::sync::watch::channel(MiniPlayerSnapshot::default()).0,
             overlay,
             discord,
             hotkeys,
             bg_tx,
-            active_tab: NavTab::SongRequests,
-            sr_sub_tab: SongRequestsSubTab::Playback,
+            active_tab: launch.initial_tab.unwrap_or(NavTab::SongRequests),
+            sr_sub_tab: launch
+                .initial_sr_sub_tab
+                .unwrap_or(SongRequestsSubTab::Playback),
             signed_in,
             auth_busy: false,
             auth_show_advanced,
@@ -892,18 +908,32 @@ impl TwirDesktopApp {
         if app.signed_in {
             app.fetch_user_profile();
             app.fetch_sr_settings();
+            if app.sr_sub_tab == SongRequestsSubTab::Playlist {
+                app.fetch_fallback_playlist(cx);
+            }
             app.trigger_background_sync();
         }
         if app.config.auto_check_updates {
             app.check_velopack_updates(cx);
         }
-        if !prev_seen_version.is_empty() && prev_seen_version != APP_VERSION {
+        if launch.open_whats_new {
+            app.open_whats_new_modal(cx);
+        } else if !prev_seen_version.is_empty() && prev_seen_version != APP_VERSION {
             app.fetch_release_notes_range(
                 prev_seen_version,
                 Some(APP_VERSION.to_owned()),
                 format!("What's New in v{APP_VERSION}"),
                 true,
             );
+        }
+        if launch.open_mini_player {
+            app.sync_mini_player_state();
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.toggle_mini_player(cx);
+                });
+            })
+            .detach();
         }
         app
     }
@@ -4045,16 +4075,86 @@ impl TwirDesktopApp {
         );
     }
 
-    pub(crate) fn toggle_mini_player(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.mini_player_window.take() {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
+    fn sync_mini_player_state(&self) {
+        let title = self
+            .current_title()
+            .unwrap_or_else(|| "Nothing playing".to_owned());
+        let pos = self.live_playback_position_secs();
+        let dur = self.current_duration_secs();
+        let progress_ratio = dur
+            .filter(|&d| d > 0)
+            .map(|d| (pos / d as f64).clamp(0.0, 1.0) as f32)
+            .unwrap_or(0.0);
+        let time_label = match dur {
+            Some(d) if d > 0 => format!(
+                "{} / {}",
+                format_duration(pos.round().max(0.0) as i64),
+                format_duration(d)
+            ),
+            _ => String::new(),
+        };
+        let lyric_line = match &self.lyrics_state {
+            LyricsLoadState::Loaded { track, .. } if track.has_synced() => {
+                crate::lyrics::active_line_index(&track.synced, pos + self.lyrics_offset_secs)
+                    .and_then(|idx| track.synced.get(idx))
+                    .map(|line| line.text.clone())
+                    .filter(|s| !s.trim().is_empty())
+            }
+            _ => None,
+        };
+        let subtitle = self
+            .remote_playback
+            .as_ref()
+            .filter(|p| !p.video_id.is_empty())
+            .map(|p| {
+                self.queue
+                    .iter()
+                    .find(|q| q.id == p.video_id)
+                    .map(|q| {
+                        if q.ordered_by_display_name.is_empty() {
+                            format!("Requested by {}", q.ordered_by_name)
+                        } else {
+                            format!("Requested by {}", q.ordered_by_display_name)
+                        }
+                    })
+                    .unwrap_or_else(|| "Fallback playlist".to_owned())
+            })
+            .unwrap_or_else(|| {
+                if self.queue.is_empty() {
+                    "Ready for requests".to_owned()
+                } else {
+                    format!("{} track(s) in queue", self.queue.len())
+                }
             });
+
+        let _ = self.mini_player_tx.send(MiniPlayerSnapshot {
+            title,
+            subtitle,
+            is_playing: self.is_playing(),
+            volume: self.effective_volume(),
+            thumb_image: self.thumb_image.clone(),
+            progress_ratio,
+            time_label,
+            lyric_line,
+            ducking_active: self.ducking.state().is_ducking(),
+        });
+    }
+
+    pub(crate) fn toggle_mini_player(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.mini_player_window.take()
+            && handle
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_ok()
+        {
             cx.notify();
             return;
         }
 
+        self.sync_mini_player_state();
         let app_entity = cx.entity();
+        let snapshot_rx = self.mini_player_tx.subscribe();
         let bounds = Bounds::centered(
             None,
             size(px(MINI_PLAYER_WIDTH), px(MINI_PLAYER_HEIGHT)),
@@ -4062,6 +4162,7 @@ impl TwirDesktopApp {
         );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(MINI_PLAYER_WIDTH), px(MINI_PLAYER_HEIGHT))),
             titlebar: None,
             kind: WindowKind::PopUp,
             is_movable: true,
@@ -4071,7 +4172,7 @@ impl TwirDesktopApp {
             ..Default::default()
         };
         match cx.open_window(options, move |_window, cx| {
-            cx.new(|cx| MiniPlayerView::new(app_entity.clone(), cx))
+            cx.new(|cx| MiniPlayerView::new(app_entity.clone(), snapshot_rx.clone(), cx))
         }) {
             Ok(handle) => {
                 self.mini_player_window = Some(handle);
@@ -4542,11 +4643,16 @@ impl TwirDesktopApp {
                                 .child(heading.to_owned()),
                         );
                     } else {
+                        let cleaned = trimmed
+                            .strip_prefix("* ")
+                            .or_else(|| trimmed.strip_prefix("- "))
+                            .map(|item| format!("• {}", item.replace("**", "")))
+                            .unwrap_or_else(|| trimmed.replace("**", ""));
                         lines_col = lines_col.child(
                             div()
                                 .text_xs()
                                 .text_color(theme::ink_secondary())
-                                .child(trimmed.to_owned()),
+                                .child(cleaned),
                         );
                     }
                 }

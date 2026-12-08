@@ -400,7 +400,7 @@ impl TwirDesktopApp {
                                     .child(action_btn_sm(
                                         "fallback-clear-all",
                                         BtnVariant::Secondary,
-                                        Some("trash-2"),
+                                        Some("trash"),
                                         "Clear",
                                         cx.listener(|this, _, _, cx| {
                                             this.clear_fallback_playlist(cx);
@@ -612,7 +612,7 @@ impl TwirDesktopApp {
                 ))
                 .child(icon_btn(
                     ("fallback-del", number),
-                    "trash-2",
+                    "trash",
                     28.,
                     14.,
                     false,

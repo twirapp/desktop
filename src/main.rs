@@ -53,6 +53,7 @@ fn main() {
         }
     };
 
+    let launch = parse_launch_options();
     let app_rt = Arc::clone(&rt);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -73,11 +74,60 @@ fn main() {
 
             let store = store.clone();
             let rt = Arc::clone(&app_rt);
+            let launch_opts = launch.clone();
             if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| ui::TwirDesktopApp::new(store, rt, window, cx))
+                cx.new(|cx| ui::TwirDesktopApp::new(store, rt, launch_opts, window, cx))
             }) {
                 tracing::error!(error = %err, "failed to open main window");
             }
             cx.activate(true);
         });
+}
+
+fn parse_launch_options() -> ui::LaunchOptions {
+    let mut opts = ui::LaunchOptions::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--tab" => {
+                if let Some(tab) = args.next() {
+                    match tab.to_ascii_lowercase().as_str() {
+                        "sr" | "playback" => {
+                            opts.initial_tab = Some(ui::NavTab::SongRequests);
+                            opts.initial_sr_sub_tab = Some(ui::SongRequestsSubTab::Playback);
+                        }
+                        "playlist" => {
+                            opts.initial_tab = Some(ui::NavTab::SongRequests);
+                            opts.initial_sr_sub_tab = Some(ui::SongRequestsSubTab::Playlist);
+                        }
+                        "history" => {
+                            opts.initial_tab = Some(ui::NavTab::SongRequests);
+                            opts.initial_sr_sub_tab = Some(ui::SongRequestsSubTab::History);
+                        }
+                        "sr-settings" => {
+                            opts.initial_tab = Some(ui::NavTab::SongRequests);
+                            opts.initial_sr_sub_tab = Some(ui::SongRequestsSubTab::Settings);
+                        }
+                        "stream" | "obs" => {
+                            opts.initial_tab = Some(ui::NavTab::StreamControls);
+                        }
+                        "hotkeys" => {
+                            opts.initial_tab = Some(ui::NavTab::Hotkeys);
+                        }
+                        "discord" => {
+                            opts.initial_tab = Some(ui::NavTab::DiscordRpc);
+                        }
+                        "settings" => {
+                            opts.initial_tab = Some(ui::NavTab::AppSettings);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "--mini-player" => opts.open_mini_player = true,
+            "--whats-new" => opts.open_whats_new = true,
+            _ => {}
+        }
+    }
+    opts
 }

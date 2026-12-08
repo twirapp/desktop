@@ -702,7 +702,7 @@ impl TwirDesktopApp {
                                     .child(action_btn_sm(
                                         "sr-clear-queue",
                                         BtnVariant::Secondary,
-                                        Some("trash-2"),
+                                        Some("trash"),
                                         "Clear",
                                         cx.listener(|this, _, _, _| {
                                             this.clear_queue();
@@ -891,7 +891,7 @@ impl TwirDesktopApp {
                     ))
                     .child(icon_btn(
                         ("del-row", idx),
-                        "trash-2",
+                        "trash",
                         28.,
                         14.,
                         false,
@@ -1450,7 +1450,7 @@ impl TwirDesktopApp {
                     .child(action_btn_sm(
                         "history-clear-btn",
                         BtnVariant::Secondary,
-                        Some("trash-2"),
+                        Some("trash"),
                         "Clear History",
                         cx.listener(|this, _, _, cx| {
                             this.clear_track_history(cx);

@@ -592,7 +592,7 @@ impl TwirDesktopApp {
                                                     action_btn_sm(
                                                         "clear-yt-cookies-btn",
                                                         BtnVariant::Ghost,
-                                                        Some("trash-2"),
+                                                        Some("trash"),
                                                         "Clear saved",
                                                         cx.listener(|this, _, _, cx| {
                                                             this.clear_youtube_cookies(cx);
