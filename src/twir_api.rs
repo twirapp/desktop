@@ -756,21 +756,9 @@ impl TwirClient {
         minutes: i32,
         text: Option<String>,
     ) -> Result<(), ApiError> {
-        #[derive(Serialize)]
-        struct Body {
-            time: i32,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            text: Option<String>,
-        }
+        let body = BrbStartRequestBody::new(minutes, text);
         let _: serde_json::Value = self
-            .authed_request(
-                Method::PUT,
-                "/v1/channels/overlays/brb/start",
-                Some(&Body {
-                    time: minutes.clamp(1, 720),
-                    text: text.filter(|s| !s.trim().is_empty()),
-                }),
-            )
+            .authed_request(Method::PUT, "/v1/channels/overlays/brb/start", Some(&body))
             .await?;
         Ok(())
     }
@@ -1074,5 +1062,45 @@ fn detect_image_format(content_type: &str, bytes: &[u8]) -> Option<gpui_kit::Ima
         Some(gpui_kit::ImageFormat::Webp)
     } else {
         None
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct BrbStartRequestBody {
+    time: i32,
+    text: Option<String>,
+}
+
+impl BrbStartRequestBody {
+    fn new(minutes: i32, text: Option<String>) -> Self {
+        Self {
+            time: minutes.clamp(1, 720),
+            text: text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brb_start_request_body_always_includes_required_text_field() -> Result<(), serde_json::Error>
+    {
+        let empty = serde_json::to_value(BrbStartRequestBody::new(5, None))?;
+        assert_eq!(empty, serde_json::json!({ "time": 5, "text": null }));
+
+        let blank = serde_json::to_value(BrbStartRequestBody::new(5, Some("   ".to_owned())))?;
+        assert_eq!(blank, serde_json::json!({ "time": 5, "text": null }));
+
+        let with_text = serde_json::to_value(BrbStartRequestBody::new(
+            10,
+            Some("  Grabbing coffee  ".to_owned()),
+        ))?;
+        assert_eq!(
+            with_text,
+            serde_json::json!({ "time": 10, "text": "Grabbing coffee" })
+        );
+        Ok(())
     }
 }
