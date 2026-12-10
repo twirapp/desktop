@@ -90,6 +90,98 @@ pub fn pill_badge(label: impl Into<SharedString>, tone: BadgeTone, dot: bool) ->
         )
 }
 
+#[derive(Debug, Clone)]
+pub struct InlineFeedback {
+    pub tone: BadgeTone,
+    pub message: String,
+}
+
+impl InlineFeedback {
+    pub fn info(message: impl Into<String>) -> Self {
+        Self {
+            tone: BadgeTone::Accent,
+            message: message.into(),
+        }
+    }
+
+    pub fn success(message: impl Into<String>) -> Self {
+        Self {
+            tone: BadgeTone::Success,
+            message: message.into(),
+        }
+    }
+
+    pub fn danger(message: impl Into<String>) -> Self {
+        Self {
+            tone: BadgeTone::Danger,
+            message: message.into(),
+        }
+    }
+
+    pub fn neutral(message: impl Into<String>) -> Self {
+        Self {
+            tone: BadgeTone::Neutral,
+            message: message.into(),
+        }
+    }
+}
+
+/// Contextual inline status notice rendered right next to the controls that triggered it.
+pub fn inline_feedback_banner(feedback: &InlineFeedback) -> Div {
+    let (bg, fg, dot_color) = match feedback.tone {
+        BadgeTone::Neutral => (
+            theme::bg_muted(),
+            theme::ink_secondary(),
+            theme::ink_muted(),
+        ),
+        BadgeTone::Accent => (
+            theme::primary_soft_bg(),
+            theme::primary_soft_text(),
+            theme::primary(),
+        ),
+        BadgeTone::Success => (
+            theme::status_success_bg(),
+            theme::status_success_text(),
+            theme::status_success(),
+        ),
+        BadgeTone::Warning => (
+            theme::status_warning_bg(),
+            theme::status_warning_text(),
+            theme::status_warning(),
+        ),
+        BadgeTone::Danger => (
+            theme::status_danger_bg(),
+            theme::status_danger_text(),
+            theme::status_danger(),
+        ),
+    };
+
+    div()
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded(RADIUS_MD)
+        .bg(bg)
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(dot_color),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(fg)
+                .child(feedback.message.clone()),
+        )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BtnVariant {
     Primary,

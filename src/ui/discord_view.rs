@@ -8,8 +8,8 @@ use crate::player::{COOKIES_SOURCE_FILE, YOUTUBE_COOKIE_BROWSERS};
 use crate::updater::UpdateStatus;
 
 use super::components::{
-    BadgeTone, BtnVariant, action_btn, action_btn_sm, beta_input, lucide, pill_badge,
-    section_panel, segment_btn, segmented_track, toggle_switch,
+    BadgeTone, BtnVariant, action_btn, action_btn_sm, beta_input, inline_feedback_banner, lucide,
+    pill_badge, section_panel, segment_btn, segmented_track, toggle_switch,
 };
 use super::theme::{self, RADIUS_MD, RADIUS_SM};
 use super::{NavTab, TwirDesktopApp};
@@ -49,6 +49,10 @@ impl TwirDesktopApp {
             .flex_col()
             .overflow_hidden()
             .child(header)
+            .children(
+                self.render_banner()
+                    .map(|banner| div().px_6().pt_3().flex_shrink_0().child(banner)),
+            )
             .child(
                 div()
                     .id("discord-rpc-scroll")
@@ -61,7 +65,6 @@ impl TwirDesktopApp {
                     .pt_5()
                     .pb_6()
                     .overflow_y_scroll()
-                    .children(self.render_banner())
                     .child(
                         section_panel(
                             "Listening Status",
@@ -352,6 +355,10 @@ impl TwirDesktopApp {
             .flex_col()
             .overflow_hidden()
             .child(header)
+            .children(
+                self.render_banner()
+                    .map(|banner| div().px_6().pt_3().flex_shrink_0().child(banner)),
+            )
             .child(
                 div()
                     .id("app-settings-scroll")
@@ -364,7 +371,6 @@ impl TwirDesktopApp {
                     .pt_5()
                     .pb_6()
                     .overflow_y_scroll()
-                    .children(self.render_banner())
                     .child(
                         section_panel(
                             "Twir OAuth Session",
@@ -449,7 +455,8 @@ impl TwirDesktopApp {
                                         .child(
                                             "Tip: Set Browser Source to 640×360 (16:9). Audio stays in Twir Desktop so OBS never echoes.",
                                         ),
-                                ),
+                                )
+                                .children(self.overlay_feedback.as_ref().map(inline_feedback_banner)),
                         ),
                     )
                     .child(
@@ -481,6 +488,7 @@ impl TwirDesktopApp {
                                 .gap_3()
                                 .child(binary_status_row("yt-dlp", &ytdlp_label, ytdlp_ok))
                                 .child(binary_status_row("ffmpeg", &ffmpeg_label, ffmpeg_ok))
+                                .children(self.ytdlp_feedback.as_ref().map(inline_feedback_banner))
                                 .child(
                                     div()
                                         .pt_1()
@@ -614,6 +622,11 @@ impl TwirDesktopApp {
                                                         cx.notify();
                                                     }),
                                                 )),
+                                        )
+                                        .children(
+                                            self.cookies_feedback
+                                                .as_ref()
+                                                .map(inline_feedback_banner),
                                         )
                                         .child(
                                             div()
@@ -816,6 +829,11 @@ impl TwirDesktopApp {
                                                         ),
                                                 )
                                         })),
+                                )
+                                .children(
+                                    self.audio_processing_feedback
+                                        .as_ref()
+                                        .map(inline_feedback_banner),
                                 ),
                         )
                     })
@@ -901,6 +919,11 @@ impl TwirDesktopApp {
                                                 this.toggle_minimize_to_tray(!tray_on, cx);
                                             }),
                                         )),
+                                )
+                                .children(
+                                    self.desktop_behavior_feedback
+                                        .as_ref()
+                                        .map(inline_feedback_banner),
                                 ),
                         )
                     })

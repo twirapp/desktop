@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use self::components::{
-    BadgeTone, BtnVariant, action_btn, action_btn_sm, icon_btn, lucide, pill_badge,
+    BadgeTone, BtnVariant, InlineFeedback, action_btn, action_btn_sm, icon_btn, lucide, pill_badge,
 };
 use self::lyrics_view::LyricsLoadState;
 use self::mini_player::{
@@ -264,6 +264,11 @@ pub struct TwirDesktopApp {
     pub(crate) cookies_help_open: bool,
     pub(crate) cookies_probing: bool,
     pub(crate) cookies_probe_report: Option<CookieProbeReport>,
+    pub(crate) overlay_feedback: Option<InlineFeedback>,
+    pub(crate) ytdlp_feedback: Option<InlineFeedback>,
+    pub(crate) cookies_feedback: Option<InlineFeedback>,
+    pub(crate) audio_processing_feedback: Option<InlineFeedback>,
+    pub(crate) desktop_behavior_feedback: Option<InlineFeedback>,
     pub(crate) brb_busy: bool,
     pub(crate) whats_new_open: bool,
     pub(crate) whats_new_title: String,
@@ -846,6 +851,11 @@ impl TwirDesktopApp {
             cookies_help_open: false,
             cookies_probing: false,
             cookies_probe_report: None,
+            overlay_feedback: None,
+            ytdlp_feedback: None,
+            cookies_feedback: None,
+            audio_processing_feedback: None,
+            desktop_behavior_feedback: None,
             brb_busy: false,
             whats_new_open: false,
             whats_new_title: String::new(),
@@ -1170,11 +1180,14 @@ impl TwirDesktopApp {
                 match res {
                     Ok(path) => {
                         self.audio.refresh_ytdlp();
-                        self.banner_error = None;
-                        self.banner_info = Some(format!("Installed yt-dlp at {path}"));
+                        self.ytdlp_feedback = Some(InlineFeedback::success(format!(
+                            "Installed yt-dlp at {path}"
+                        )));
                     }
                     Err(err) => {
-                        self.banner_error = Some(format!("Failed to install yt-dlp: {err}"));
+                        self.ytdlp_feedback = Some(InlineFeedback::danger(format!(
+                            "Failed to install yt-dlp: {err}"
+                        )));
                     }
                 }
             }
@@ -1186,16 +1199,18 @@ impl TwirDesktopApp {
                             self.config.youtube_cookies_browser = source.clone();
                             let _ = self.store.save_config(&self.config);
                             self.audio.set_cookies_browser(source);
-                            self.banner_error = None;
-                            self.banner_info = Some(report.summary.clone());
+                            self.cookies_feedback =
+                                Some(InlineFeedback::success(report.summary.clone()));
                         } else {
-                            self.banner_info = None;
-                            self.banner_error = Some(report.summary.clone());
+                            self.cookies_feedback =
+                                Some(InlineFeedback::danger(report.summary.clone()));
                         }
                         self.cookies_probe_report = Some(report);
                     }
                     Err(err) => {
-                        self.banner_error = Some(format!("YouTube cookies probe failed: {err}"));
+                        self.cookies_feedback = Some(InlineFeedback::danger(format!(
+                            "YouTube cookies probe failed: {err}"
+                        )));
                     }
                 }
             }
@@ -1437,13 +1452,12 @@ impl TwirDesktopApp {
         self.audio.set_cookies_browser(normalized.clone());
         self.consecutive_playback_failures = 0;
         self.last_failed_video_id = None;
-        self.banner_error = None;
-        self.banner_info = Some(if normalized.is_empty() {
-            "Disabled yt-dlp browser cookies.".to_owned()
+        self.cookies_feedback = Some(if normalized.is_empty() {
+            InlineFeedback::neutral("Disabled yt-dlp browser cookies.")
         } else if normalized == COOKIES_SOURCE_FILE {
-            "Using saved cookies.txt for YouTube playback.".to_owned()
+            InlineFeedback::success("Using saved cookies.txt for YouTube playback.")
         } else {
-            format!("Using {normalized} cookies for YouTube playback.")
+            InlineFeedback::success(format!("Using {normalized} cookies for YouTube playback."))
         });
         if let Some(remote) = &self.remote_playback
             && remote.is_playing
@@ -1462,10 +1476,9 @@ impl TwirDesktopApp {
             .and_then(|item| item.text())
             .filter(|text| !text.trim().is_empty())
         else {
-            self.banner_error = Some(
-                "Clipboard is empty — copy your YouTube cookies.txt or Cookie header first."
-                    .to_owned(),
-            );
+            self.cookies_feedback = Some(InlineFeedback::danger(
+                "Clipboard is empty — copy your YouTube cookies.txt or Cookie header first.",
+            ));
             cx.notify();
             return;
         };
@@ -1478,10 +1491,9 @@ impl TwirDesktopApp {
                     .set_cookies_browser(COOKIES_SOURCE_FILE.to_owned());
                 self.consecutive_playback_failures = 0;
                 self.last_failed_video_id = None;
-                self.banner_error = None;
-                self.banner_info = Some(format!(
+                self.cookies_feedback = Some(InlineFeedback::success(format!(
                     "Saved {count} YouTube cookies — active for yt-dlp playback."
-                ));
+                )));
                 if let Some(remote) = &self.remote_playback
                     && remote.is_playing
                     && self.config.local_audio_enabled
@@ -1492,7 +1504,9 @@ impl TwirDesktopApp {
                 }
             }
             Err(err) => {
-                self.banner_error = Some(format!("Could not import cookies: {err}"));
+                self.cookies_feedback = Some(InlineFeedback::danger(format!(
+                    "Could not import cookies: {err}"
+                )));
             }
         }
         cx.notify();
@@ -1505,7 +1519,7 @@ impl TwirDesktopApp {
             let _ = self.store.save_config(&self.config);
             self.audio.set_cookies_browser(String::new());
         }
-        self.banner_info = Some("Cleared saved YouTube cookies.".to_owned());
+        self.cookies_feedback = Some(InlineFeedback::neutral("Cleared saved YouTube cookies."));
         cx.notify();
     }
 
@@ -1748,12 +1762,22 @@ impl TwirDesktopApp {
     pub(crate) fn copy_lyrics_overlay_url(&mut self, cx: &mut Context<Self>) {
         if let Some(url) = self.overlay.lyrics_only_url() {
             cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-            self.banner_error = None;
-            self.banner_info = Some(format!(
+            let msg = format!(
                 "Copied OBS Lyrics Overlay URL ({url}) — transparent synced lyrics for OBS."
-            ));
+            );
+            if self.active_tab == NavTab::AppSettings {
+                self.overlay_feedback = Some(InlineFeedback::success(msg));
+            } else {
+                self.banner_error = None;
+                self.banner_info = Some(msg);
+            }
         } else {
-            self.banner_error = Some("OBS overlay server is still starting...".to_owned());
+            let msg = "OBS overlay server is still starting...".to_owned();
+            if self.active_tab == NavTab::AppSettings {
+                self.overlay_feedback = Some(InlineFeedback::danger(msg));
+            } else {
+                self.banner_error = Some(msg);
+            }
         }
         cx.notify();
     }
@@ -2784,12 +2808,22 @@ impl TwirDesktopApp {
         };
         if let Some(url) = url {
             cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-            self.banner_error = None;
-            self.banner_info = Some(format!(
+            let msg = format!(
                 "Copied OBS Browser Source URL ({url}) — paste in OBS (muted video synced to desktop audio)."
-            ));
+            );
+            if self.active_tab == NavTab::AppSettings {
+                self.overlay_feedback = Some(InlineFeedback::success(msg));
+            } else {
+                self.banner_error = None;
+                self.banner_info = Some(msg);
+            }
         } else {
-            self.banner_error = Some("OBS overlay server is still starting...".to_owned());
+            let msg = "OBS overlay server is still starting...".to_owned();
+            if self.active_tab == NavTab::AppSettings {
+                self.overlay_feedback = Some(InlineFeedback::danger(msg));
+            } else {
+                self.banner_error = Some(msg);
+            }
         }
         cx.notify();
     }
@@ -2963,6 +2997,7 @@ impl TwirDesktopApp {
             return;
         }
         self.ytdlp_installing = true;
+        self.ytdlp_feedback = Some(InlineFeedback::info("Downloading latest yt-dlp binary…"));
         let http = self.api.http().clone();
         let bin_dir = self.store.bin_dir();
         let tx = self.bg_tx.clone();
@@ -4207,11 +4242,12 @@ impl TwirDesktopApp {
         self.config.audio_normalize = enabled;
         let _ = self.store.save_config(&self.config);
         self.audio.set_normalize(enabled);
-        self.banner_error = None;
-        self.banner_info = Some(if enabled {
-            "Loudness normalization enabled (applies from the next track or seek).".to_owned()
+        self.audio_processing_feedback = Some(if enabled {
+            InlineFeedback::success(
+                "Loudness normalization enabled (applies from the next track or seek).",
+            )
         } else {
-            "Loudness normalization disabled.".to_owned()
+            InlineFeedback::neutral("Loudness normalization disabled.")
         });
         cx.notify();
     }
@@ -4243,15 +4279,16 @@ impl TwirDesktopApp {
             Ok(()) => {
                 self.config.launch_at_login = enabled;
                 let _ = self.store.save_config(&self.config);
-                self.banner_error = None;
-                self.banner_info = Some(if enabled {
-                    "Twir Desktop will now launch at login.".to_owned()
+                self.desktop_behavior_feedback = Some(if enabled {
+                    InlineFeedback::success("Twir Desktop will now launch at login.")
                 } else {
-                    "Launch at login disabled.".to_owned()
+                    InlineFeedback::neutral("Launch at login disabled.")
                 });
             }
             Err(err) => {
-                self.banner_error = Some(format!("Could not update Launch at Login: {err}"));
+                self.desktop_behavior_feedback = Some(InlineFeedback::danger(format!(
+                    "Could not update Launch at Login: {err}"
+                )));
             }
         }
         cx.notify();
@@ -4286,9 +4323,9 @@ impl TwirDesktopApp {
             return;
         }
         self.cookies_probing = true;
-        self.banner_error = None;
-        self.banner_info =
-            Some("Testing saved cookies and installed browsers with yt-dlp…".to_owned());
+        self.cookies_feedback = Some(InlineFeedback::info(
+            "Testing saved cookies and installed browsers with yt-dlp…",
+        ));
         let ytdlp_override = self.config.ytdlp_path.clone();
         let bin_dir = self.store.bin_dir();
         let cookies_file = self.store.youtube_cookies_path();
