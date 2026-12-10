@@ -1286,18 +1286,32 @@ impl TwirDesktopApp {
     }
 
     fn prefetch_upcoming_track(&self) {
-        if !self.config.local_audio_enabled || !self.has_desktop_playback_lease() {
+        let is_youtube_mode = self
+            .sr_settings
+            .as_ref()
+            .is_none_or(|s| s.mode == SongRequestMode::Youtube);
+        if !self.config.local_audio_enabled
+            || !is_youtube_mode
+            || !self.has_desktop_playback_lease()
+        {
             return;
         }
-        let current_vid = self
+        // Only prefetch while playback is actively running; never spawn background yt-dlp
+        // downloads while idle or paused.
+        let Some(remote) = self
             .remote_playback
             .as_ref()
-            .map(|p| p.video_id.as_str())
-            .filter(|s| !s.is_empty());
+            .filter(|p| p.is_playing && !p.video_id.is_empty())
+        else {
+            return;
+        };
+        let current_vid = remote.video_id.as_str();
         let local_vid = self.audio_snapshot.video_id.as_deref();
-        if let Some(next_item) = self.queue.iter().find(|item| {
-            Some(item.id.as_str()) != current_vid && Some(item.id.as_str()) != local_vid
-        }) {
+        if let Some(next_item) = self
+            .queue
+            .iter()
+            .find(|item| item.id.as_str() != current_vid && Some(item.id.as_str()) != local_vid)
+        {
             self.audio.prefetch(next_item.id.clone());
         }
     }
@@ -1518,6 +1532,7 @@ impl TwirDesktopApp {
             .unwrap_or_else(|| video_id.clone());
 
         let stop_loop = match kind {
+            PlaybackFailureKind::YouTubeRateLimited => true,
             PlaybackFailureKind::YouTubeBotCheck => self.consecutive_playback_failures >= 2,
             PlaybackFailureKind::VideoUnavailable | PlaybackFailureKind::Other => {
                 self.consecutive_playback_failures >= 3
@@ -1534,6 +1549,9 @@ impl TwirDesktopApp {
             });
             self.banner_info = None;
             self.banner_error = Some(match kind {
+                PlaybackFailureKind::YouTubeRateLimited => {
+                    "YouTube rate-limited this session. Playback paused to avoid skipping your queue — wait a bit, switch cookies in Settings -> Native Media Engine, or use OBS / Web output.".to_owned()
+                }
                 PlaybackFailureKind::YouTubeBotCheck => {
                     "YouTube blocked playback (bot check: sign-in required). Open Settings -> Native Media Engine -> YouTube Cookies and pick your browser, or switch output to OBS / Web.".to_owned()
                 }
@@ -1546,6 +1564,7 @@ impl TwirDesktopApp {
 
         self.banner_info = None;
         self.banner_error = Some(match kind {
+            PlaybackFailureKind::YouTubeRateLimited => reason,
             PlaybackFailureKind::YouTubeBotCheck => format!(
                 "YouTube bot check blocked \"{track_title}\" — skipping to next track. Pick a browser in Settings -> YouTube Cookies to fix."
             ),

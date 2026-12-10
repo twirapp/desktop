@@ -7,13 +7,14 @@
 //!   48 kHz stereo PCM audio + 480×270 24fps BGRA GPU frames synced to the audio sample clock.
 //! - Falls back gracefully to audio-only `yt-dlp` + Symphonia decoding when `ffmpeg` is absent.
 
+use std::collections::HashMap;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::RenderImage;
@@ -46,6 +47,9 @@ const VIDEO_FPS: f64 = 24.0;
 const VIDEO_FRAME_BYTES: usize = (VIDEO_WIDTH as usize) * (VIDEO_HEIGHT as usize) * 4;
 const OVERLAY_JPEG_QUALITY: u8 = 82;
 const MAX_CACHED_TRACKS: usize = 15;
+const PREFETCH_VIDEO_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const PREFETCH_GLOBAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybackStatus {
@@ -100,6 +104,8 @@ pub const YOUTUBE_COOKIE_BROWSERS: &[(&str, &str)] = &[
 pub enum PlaybackFailureKind {
     /// YouTube refused anonymous extraction ("Sign in to confirm you're not a bot").
     YouTubeBotCheck,
+    /// YouTube rate-limited the current IP/session (HTTP 429 / "rate-limited by YouTube").
+    YouTubeRateLimited,
     /// Video is unavailable, private, geo-blocked, or age-restricted.
     VideoUnavailable,
     /// Any other yt-dlp, ffmpeg, network, or audio-device failure.
@@ -147,6 +153,27 @@ impl From<std::io::Error> for PipelineError {
     }
 }
 
+/// Returns `true` when `yt-dlp` output indicates a YouTube session/IP rate-limit.
+pub(crate) fn is_rate_limit_error(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("rate-limited")
+        || lower.contains("rate limited")
+        || lower.contains("too many requests")
+        || lower.contains("http error 429")
+}
+
+/// Returns `true` when a prefetch error affects all YouTube requests (rate-limit or bot/cookie
+/// failure) and should pause background prefetching globally rather than only for one video.
+fn is_global_prefetch_backoff_error(stderr: &str) -> bool {
+    if is_rate_limit_error(stderr) {
+        return true;
+    }
+    matches!(
+        classify_playback_failure(stderr, "", "").0,
+        PlaybackFailureKind::YouTubeBotCheck | PlaybackFailureKind::YouTubeRateLimited
+    )
+}
+
 /// Classifies `yt-dlp` / `ffmpeg` error text into a structured failure kind and concise message.
 pub(crate) fn classify_playback_failure(
     ytdlp_stderr: &str,
@@ -154,6 +181,12 @@ pub(crate) fn classify_playback_failure(
     fallback: &str,
 ) -> (PlaybackFailureKind, String) {
     let combined = format!("{ytdlp_stderr}\n{fallback}").to_lowercase();
+    if is_rate_limit_error(&combined) {
+        return (
+            PlaybackFailureKind::YouTubeRateLimited,
+            "YouTube rate-limited this session — wait a bit or change cookies/network".to_owned(),
+        );
+    }
     if combined.contains("confirm you") && combined.contains("not a bot") {
         return (
             PlaybackFailureKind::YouTubeBotCheck,
@@ -551,6 +584,7 @@ async fn run_control_loop(
     let mut active_clock: Option<Arc<PlaybackClock>> = None;
     let mut active_video_id: Option<String> = None;
     let mut prefetch_in_flight: Option<(String, tokio::task::JoinHandle<()>)> = None;
+    let prefetch_backoff = Arc::new(Mutex::new(PrefetchBackoff::default()));
 
     let cancel_active = |task: &mut Option<tokio::task::JoinHandle<()>>,
                          clock: &mut Option<Arc<PlaybackClock>>,
@@ -575,7 +609,12 @@ async fn run_control_loop(
                 }
                 if prefetch_in_flight
                     .as_ref()
-                    .is_some_and(|(id, h)| id == &video_id && !h.is_finished())
+                    .is_some_and(|(_, h)| !h.is_finished())
+                {
+                    continue;
+                }
+                if let Ok(mut guard) = prefetch_backoff.lock()
+                    && guard.should_skip(&video_id, Instant::now())
                 {
                     continue;
                 }
@@ -586,11 +625,20 @@ async fn run_control_loop(
                 let vid = video_id.clone();
                 let cookies = cookies_browser.clone();
                 let cfile = cookies_file.clone();
+                let backoff = Arc::clone(&prefetch_backoff);
                 let handle = tokio::spawn(async move {
                     if let Err(err) =
                         prefetch_to_cache(&ytdlp, &cache, &vid, &cookies, &cfile).await
                     {
-                        tracing::debug!(video_id = %vid, error = %err, "background prefetch failed");
+                        if let Ok(mut guard) = backoff.lock() {
+                            guard.record_failure(vid.clone(), err.global_backoff, Instant::now());
+                        }
+                        tracing::warn!(
+                            video_id = %vid,
+                            global_backoff = err.global_backoff,
+                            error = %err.message,
+                            "background prefetch failed; cooling down"
+                        );
                     }
                 });
                 prefetch_in_flight = Some((video_id, handle));
@@ -646,6 +694,7 @@ async fn run_control_loop(
                 let cookies_clone = cookies_browser.clone();
                 let cookies_file_clone = cookies_file.clone();
                 let normalize_now = normalize;
+                let backoff_clone = Arc::clone(&prefetch_backoff);
 
                 active_task = Some(tokio::spawn(async move {
                     let res = if use_video && let Some(ffmpeg_path) = ffmpeg {
@@ -683,6 +732,14 @@ async fn run_control_loop(
                     };
 
                     if let Err(err) = res {
+                        let global = matches!(
+                            err.kind,
+                            PlaybackFailureKind::YouTubeRateLimited
+                                | PlaybackFailureKind::YouTubeBotCheck
+                        );
+                        if let Ok(mut guard) = backoff_clone.lock() {
+                            guard.record_failure(video_id.clone(), global, Instant::now());
+                        }
                         tracing::warn!(video_id = %video_id, kind = ?err.kind, error = %err.message, "media pipeline failed");
                         snap_tx_clone.send_modify(|snap| {
                             snap.status = PlaybackStatus::Error(err.message.clone());
@@ -821,6 +878,9 @@ async fn run_control_loop(
             }
             ControlCmd::SetYtdlpOverride(path) => {
                 ytdlp_override = path;
+                if let Ok(mut guard) = prefetch_backoff.lock() {
+                    guard.clear();
+                }
                 let found = locate_ytdlp(&ytdlp_override, &bin_dir);
                 snapshot_tx.send_modify(|snap| {
                     snap.ytdlp_path = found;
@@ -828,8 +888,14 @@ async fn run_control_loop(
             }
             ControlCmd::SetCookiesBrowser(browser) => {
                 cookies_browser = browser.trim().to_owned();
+                if let Ok(mut guard) = prefetch_backoff.lock() {
+                    guard.clear();
+                }
             }
             ControlCmd::RefreshTools => {
+                if let Ok(mut guard) = prefetch_backoff.lock() {
+                    guard.clear();
+                }
                 let ytdlp = locate_ytdlp(&ytdlp_override, &bin_dir);
                 let ffmpeg = locate_ffmpeg(&bin_dir);
                 snapshot_tx.send_modify(|snap| {
@@ -1739,24 +1805,63 @@ fn cached_media_path(cache_dir: &Path, video_id: &str) -> PathBuf {
     cache_dir.join(format!("{}.mp4", sanitize_video_id(video_id)))
 }
 
+#[derive(Default)]
+struct PrefetchBackoff {
+    per_video_until: HashMap<String, Instant>,
+    global_until: Option<Instant>,
+}
+
+impl PrefetchBackoff {
+    fn should_skip(&mut self, video_id: &str, now: Instant) -> bool {
+        if let Some(until) = self.global_until {
+            if now < until {
+                return true;
+            }
+            self.global_until = None;
+        }
+        self.per_video_until.retain(|_, until| *until > now);
+        self.per_video_until
+            .get(video_id)
+            .is_some_and(|until| now < *until)
+    }
+
+    fn record_failure(&mut self, video_id: String, global_backoff: bool, now: Instant) {
+        self.per_video_until
+            .insert(video_id, now + PREFETCH_VIDEO_COOLDOWN);
+        if global_backoff {
+            self.global_until = Some(now + PREFETCH_GLOBAL_COOLDOWN);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.per_video_until.clear();
+        self.global_until = None;
+    }
+}
+
+struct PrefetchError {
+    message: String,
+    global_backoff: bool,
+}
+
 async fn prefetch_to_cache(
     ytdlp_path: &Path,
     cache_dir: &Path,
     video_id: &str,
     cookies_browser: &str,
     cookies_file: &Path,
-) -> Result<()> {
-    std::fs::create_dir_all(cache_dir)?;
+) -> std::result::Result<(), PrefetchError> {
+    std::fs::create_dir_all(cache_dir).map_err(|err| PrefetchError {
+        message: format!("create media cache dir: {err}"),
+        global_backoff: false,
+    })?;
     let target = cached_media_path(cache_dir, video_id);
     if target.is_file() {
         return Ok(());
     }
     let tmp = cache_dir.join(format!(
         ".{}.{}.part.mp4",
-        video_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect::<String>(),
+        sanitize_video_id(video_id),
         uuid::Uuid::new_v4()
     ));
 
@@ -1777,7 +1882,7 @@ async fn prefetch_to_cache(
     }
     cmd.arg(&youtube_url)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
@@ -1785,12 +1890,43 @@ async fn prefetch_to_cache(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let status = cmd.status().await.context("run yt-dlp prefetch")?;
-    if !status.success() || !tmp.is_file() {
+    let output = match tokio::time::timeout(PREFETCH_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(PrefetchError {
+                message: format!("run yt-dlp prefetch: {err}"),
+                global_backoff: false,
+            });
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(PrefetchError {
+                message: "yt-dlp prefetch timed out".to_owned(),
+                global_backoff: false,
+            });
+        }
+    };
+
+    if !output.status.success() || !tmp.is_file() {
         let _ = std::fs::remove_file(&tmp);
-        bail!("yt-dlp prefetch exited with {status}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let global_backoff = is_global_prefetch_backoff_error(&stderr);
+        let message = first_error_line(&stderr)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("yt-dlp prefetch exited with {}", output.status));
+        return Err(PrefetchError {
+            message,
+            global_backoff,
+        });
     }
-    std::fs::rename(&tmp, &target).context("commit prefetched track to cache")?;
+    std::fs::rename(&tmp, &target).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        PrefetchError {
+            message: format!("commit prefetched track to cache: {err}"),
+            global_backoff: false,
+        }
+    })?;
     prune_media_cache(cache_dir);
     tracing::info!(video_id = %video_id, "prefetched upcoming track into local cache");
     Ok(())
@@ -1986,9 +2122,57 @@ mod tests {
         );
         assert_eq!(kind, PlaybackFailureKind::VideoUnavailable);
 
+        let (kind, msg) = classify_playback_failure(
+            "ERROR: [youtube] _VC6EDQ8pL8: Video unavailable. This content isn't available, try again later.\nThe current session has been rate-limited by YouTube for up to an hour.",
+            "",
+            "",
+        );
+        assert_eq!(kind, PlaybackFailureKind::YouTubeRateLimited);
+        assert!(msg.to_lowercase().contains("rate-limited"));
+
         let (kind, msg) = classify_playback_failure("", "Connection reset by peer", "fallback");
         assert_eq!(kind, PlaybackFailureKind::Other);
         assert_eq!(msg, "Connection reset by peer");
+    }
+
+    #[test]
+    fn prefetch_backoff_respects_per_video_global_and_clear() {
+        let mut backoff = PrefetchBackoff::default();
+        let t0 = Instant::now();
+
+        assert!(!backoff.should_skip("vidA", t0));
+        backoff.record_failure("vidA".to_owned(), false, t0);
+        assert!(backoff.should_skip("vidA", t0 + Duration::from_secs(60)));
+        assert!(!backoff.should_skip("vidB", t0 + Duration::from_secs(60)));
+        assert!(!backoff.should_skip(
+            "vidA",
+            t0 + PREFETCH_VIDEO_COOLDOWN + Duration::from_secs(1)
+        ));
+
+        backoff.record_failure("vidB".to_owned(), true, t0);
+        assert!(backoff.should_skip("vidC", t0 + Duration::from_secs(60)));
+        assert!(!backoff.should_skip(
+            "vidC",
+            t0 + PREFETCH_GLOBAL_COOLDOWN + Duration::from_secs(1)
+        ));
+
+        backoff.record_failure("vidD".to_owned(), true, t0);
+        backoff.clear();
+        assert!(!backoff.should_skip("vidD", t0 + Duration::from_secs(1)));
+        assert!(!backoff.should_skip("vidE", t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn detects_rate_limit_and_bot_check_as_global_prefetch_backoff() {
+        assert!(is_global_prefetch_backoff_error(
+            "ERROR: [youtube] _VC6EDQ8pL8: Video unavailable.\nThe current session has been rate-limited by YouTube for up to an hour."
+        ));
+        assert!(is_global_prefetch_backoff_error(
+            "ERROR: [youtube] abc: Sign in to confirm you’re not a bot"
+        ));
+        assert!(!is_global_prefetch_backoff_error(
+            "ERROR: [youtube] abc: Private video. Sign in if you've been granted access"
+        ));
     }
 
     #[tokio::test]
