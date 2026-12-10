@@ -191,9 +191,11 @@ jobs:
           elif [ "$RUNTIME" = "win-x64" ]; then
             cp "target/release/$EXE_NAME" "$STAGE/$EXE_NAME"
             curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -o "$STAGE/yt-dlp.exe"
-            curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip" -o /tmp/ffmpeg.zip
-            unzip -q /tmp/ffmpeg.zip -d /tmp/ffmpeg-win
-            cp /tmp/ffmpeg-win/ffmpeg-master-latest-win64-lgpl/bin/ffmpeg.exe "$STAGE/ffmpeg.exe"
+            rm -rf ./target/ffmpeg-win ./target/ffmpeg.zip
+            curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip" -o ./target/ffmpeg.zip
+            powershell.exe -NoProfile -Command "Expand-Archive -Force -Path 'target/ffmpeg.zip' -DestinationPath 'target/ffmpeg-win'"
+            cp ./target/ffmpeg-win/ffmpeg-master-latest-win64-lgpl/bin/ffmpeg.exe "$STAGE/ffmpeg.exe"
+            rm -rf ./target/ffmpeg-win ./target/ffmpeg.zip
           elif [ "$RUNTIME" = "osx-arm64" ]; then
             APP="$STAGE/Twir Desktop.app"
             MACOS_DIR="$APP/Contents/MacOS"
