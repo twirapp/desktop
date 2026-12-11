@@ -3425,6 +3425,7 @@ impl TwirDesktopApp {
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.settings_modal_open = false;
                             this.active_tab = NavTab::SongRequests;
+                            this.clear_transient_banner();
                             if this.signed_in && this.sr_settings.is_none() {
                                 this.fetch_sr_settings();
                             }
@@ -3440,6 +3441,7 @@ impl TwirDesktopApp {
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.settings_modal_open = false;
                             this.active_tab = NavTab::StreamControls;
+                            this.clear_transient_banner();
                             cx.notify();
                         })),
                     ))
@@ -3561,34 +3563,76 @@ impl TwirDesktopApp {
             .children(tabs_bar)
     }
 
-    fn render_banner(&self) -> Option<Div> {
-        if let Some(err) = &self.banner_error {
-            return Some(
-                div()
-                    .w_full()
-                    .px_3p5()
-                    .py_2p5()
-                    .rounded(theme::RADIUS_MD)
-                    .bg(theme::status_danger_bg())
-                    .text_xs()
-                    .text_color(theme::status_danger_text())
-                    .child(err.clone()),
-            );
+    pub(crate) fn dismiss_banner(&mut self, cx: &mut Context<Self>) {
+        self.banner_error = None;
+        self.banner_info = None;
+        self.banner_error_is_playback = false;
+        cx.notify();
+    }
+
+    pub(crate) fn clear_transient_banner(&mut self) {
+        self.banner_info = None;
+        if !self.banner_error_is_playback {
+            self.banner_error = None;
         }
-        if let Some(info) = &self.banner_info {
-            return Some(
-                div()
-                    .w_full()
-                    .px_3p5()
-                    .py_2p5()
-                    .rounded(theme::RADIUS_MD)
-                    .bg(theme::primary_soft_bg())
-                    .text_xs()
-                    .text_color(theme::primary_soft_text())
-                    .child(info.clone()),
-            );
-        }
-        None
+    }
+
+    fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (text, bg, fg, id) = if let Some(err) = &self.banner_error {
+            (
+                err.clone(),
+                theme::status_danger_bg(),
+                theme::status_danger_text(),
+                "dismiss-banner-error",
+            )
+        } else if let Some(info) = &self.banner_info {
+            (
+                info.clone(),
+                theme::primary_soft_bg(),
+                theme::primary_soft_text(),
+                "dismiss-banner-info",
+            )
+        } else {
+            return None;
+        };
+
+        Some(
+            div()
+                .w_full()
+                .px_3p5()
+                .py_2()
+                .rounded(theme::RADIUS_MD)
+                .bg(bg)
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(fg)
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .size(px(22.))
+                        .rounded(theme::RADIUS_SM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Hsla::from(rgb(0xffffff)).opacity(0.08)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_banner(cx);
+                        }))
+                        .child(lucide("x", 13., fg)),
+                ),
+        )
     }
 }
 
@@ -3689,7 +3733,7 @@ impl Render for TwirDesktopApp {
                         .flex_col()
                         .p_6()
                         .gap_4()
-                        .children(self.render_banner())
+                        .children(self.render_banner(cx))
                         .child(self.render_auth_view(cx)),
                 )
                 .children(

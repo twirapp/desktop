@@ -127,6 +127,7 @@ impl TwirDesktopApp {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.sr_sub_tab = tab;
+                    this.clear_transient_banner();
                     match tab {
                         SongRequestsSubTab::Settings => this.fetch_sr_settings(),
                         SongRequestsSubTab::Playlist => this.fetch_fallback_playlist(cx),
@@ -274,7 +275,7 @@ impl TwirDesktopApp {
             .overflow_hidden()
             .child(tabs_bar)
             .children(
-                self.render_banner()
+                self.render_banner(cx)
                     .map(|b| div().px_4().pt_3().flex_shrink_0().child(b)),
             )
             .child(body)
@@ -573,31 +574,42 @@ impl TwirDesktopApp {
                 );
         }
 
+        let (card_bg, card_border, card_accent) =
+            theme::mini_lyrics_card_style(self.thumb_ambient_color);
+        let soft_hover = Hsla::from(rgb(0xffffff)).opacity(0.08);
+        let muted_line = Hsla::from(rgb(0xffffff)).opacity(0.46);
+        let next_line = Hsla::from(rgb(0xffffff)).opacity(0.62);
+
         let (prev, active, next) = self.current_synced_lyric_triplet();
         let lyrics_body: AnyElement = if prev.is_some() || active.is_some() || next.is_some() {
             div()
+                .id("mini-lyrics-body-open")
+                .cursor_pointer()
                 .flex()
                 .flex_col()
                 .gap_1()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_lyrics_cinema(cx);
+                }))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::ink_muted())
+                        .text_color(muted_line)
                         .truncate()
                         .child(prev.unwrap_or_else(|| " ".to_owned())),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::ink_primary())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
                         .truncate()
                         .child(active.unwrap_or_else(|| "♪".to_owned())),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::ink_muted())
+                        .text_color(next_line)
                         .truncate()
                         .child(next.unwrap_or_else(|| " ".to_owned())),
                 )
@@ -612,20 +624,22 @@ impl TwirDesktopApp {
             };
             div()
                 .text_xs()
-                .text_color(theme::ink_muted())
+                .text_color(next_line)
                 .child(status_msg)
                 .into_any_element()
         };
 
         div()
             .w_full()
+            .px_3()
             .py_2p5()
-            .border_t_1()
-            .border_b_1()
-            .border_color(theme::border_hairline())
+            .rounded(RADIUS_MD)
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_2()
             .child(
                 div()
                     .w_full()
@@ -635,10 +649,17 @@ impl TwirDesktopApp {
                     .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::ink_muted())
-                            .child("Lyrics"),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(6.)).rounded_full().bg(card_accent))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(card_accent)
+                                    .child("Lyrics"),
+                            ),
                     )
                     .child(
                         div()
@@ -651,10 +672,10 @@ impl TwirDesktopApp {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded(RADIUS_SM)
-                                    .hover(|s| s.bg(theme::bg_muted()))
+                                    .hover(move |s| s.bg(soft_hover))
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(theme::ink_secondary())
+                                    .text_color(Hsla::from(rgb(0xffffff)).opacity(0.72))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_lyrics_cinema(cx);
                                     }))

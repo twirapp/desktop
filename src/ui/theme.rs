@@ -92,6 +92,56 @@ pub fn stage_ambient_gradient(ambient: Option<Hsla>, enabled: bool) -> Backgroun
     )
 }
 
+/// Adaptive soft cover-tinted styling `(background, border, accent)` for the inline Mini-Lyrics card.
+/// Falls back to a refined Twir-blue tint when the cover/video is dark or monochrome so the card
+/// always stands out clearly at a glance.
+pub fn mini_lyrics_card_style(ambient: Option<Hsla>) -> (Background, Hsla, Hsla) {
+    let tint = ambient.filter(|c| c.s >= 0.14);
+    let (h, s_top, s_bot, s_border, s_accent) = match tint {
+        Some(c) => (
+            c.h,
+            c.s.clamp(0.26, 0.56),
+            c.s.clamp(0.20, 0.46),
+            c.s.clamp(0.32, 0.62),
+            c.s.clamp(0.40, 0.72),
+        ),
+        None => (222.0 / 360.0, 0.46, 0.36, 0.58, 0.74),
+    };
+
+    let top = Hsla {
+        h,
+        s: s_top,
+        l: 0.35,
+        a: 0.26,
+    }
+    .blend(bg_card());
+    let bottom = Hsla {
+        h,
+        s: s_bot,
+        l: 0.17,
+        a: 0.48,
+    }
+    .blend(bg_canvas());
+    let bg = linear_gradient(
+        145.,
+        linear_color_stop(top, 0.0),
+        linear_color_stop(bottom, 1.0),
+    );
+    let border = Hsla {
+        h,
+        s: s_border,
+        l: 0.65,
+        a: 0.24,
+    };
+    let accent = Hsla {
+        h,
+        s: s_accent,
+        l: 0.77,
+        a: 1.0,
+    };
+    (bg, border, accent)
+}
+
 // Borders (subtle crisp hairlines)
 pub fn border_hairline() -> Hsla {
     Hsla::from(rgb(0xffffff)).opacity(0.075)

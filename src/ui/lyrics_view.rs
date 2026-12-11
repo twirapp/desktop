@@ -306,7 +306,7 @@ impl TwirDesktopApp {
                     .overflow_hidden()
                     // Subtle top utility strip
                     .children(
-                        self.render_banner()
+                        self.render_banner(cx)
                             .map(|banner| div().px_6().pt_3().child(banner)),
                     )
                     .child(

@@ -447,10 +447,10 @@ impl TwirClient {
             });
         }
         if !status.is_success() {
-            let message = response.text().await.unwrap_or_default();
+            let raw = response.text().await.unwrap_or_default();
             return Err(ApiError::Status {
                 status: status.as_u16(),
-                message,
+                message: format_api_error_body(&raw),
             });
         }
         Ok(response.json().await?)
@@ -801,8 +801,11 @@ impl TwirClient {
         let response = self.http.get(&url).send().await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let message = response.text().await.unwrap_or_default();
-            return Err(ApiError::Status { status, message });
+            let raw = response.text().await.unwrap_or_default();
+            return Err(ApiError::Status {
+                status,
+                message: format_api_error_body(&raw),
+            });
         }
         let body: NowPlayingResponse = response.json().await?;
         Ok(body.data)
@@ -826,8 +829,11 @@ impl TwirClient {
         let response = self.http.get(&url).send().await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let message = response.text().await.unwrap_or_default();
-            return Err(ApiError::Status { status, message });
+            let raw = response.text().await.unwrap_or_default();
+            return Err(ApiError::Status {
+                status,
+                message: format_api_error_body(&raw),
+            });
         }
         let body: ResolveChannelResponse = response.json().await?;
         Ok(body.channel_id)
@@ -1080,9 +1086,68 @@ impl BrbStartRequestBody {
     }
 }
 
+/// Parses Twir / RFC 9457 Problem JSON error bodies into a concise human-readable message.
+fn format_api_error_body(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Request failed".to_owned();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let detail = val["detail"]
+            .as_str()
+            .or_else(|| val["message"].as_str())
+            .or_else(|| val["error"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let first_err = val["errors"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|e| e["message"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let title = val["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let base = match (detail, first_err) {
+            (Some(d), Some(e)) => format!("{d}: {e}"),
+            (Some(d), None) => d.to_owned(),
+            (None, Some(e)) => e.to_owned(),
+            (None, None) => title.unwrap_or(trimmed).to_owned(),
+        };
+
+        if base
+            .to_ascii_lowercase()
+            .contains("insufficient oauth scope")
+        {
+            return format!(
+                "{base} — sign out and sign in again in Settings to update permissions"
+            );
+        }
+        return base;
+    }
+    trimmed.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_twir_problem_json_cleanly() {
+        let raw = r#"{"$schema":"https://twir.app/api/schemas/ErrorModel.json","title":"Forbidden","status":403,"detail":"insufficient OAuth scope"}"#;
+        let msg = format_api_error_body(raw);
+        assert!(msg.contains("insufficient OAuth scope"));
+        assert!(msg.contains("sign out and sign in again"));
+        assert!(!msg.contains("$schema"));
+
+        let validation = r#"{"title":"Unprocessable Entity","status":422,"detail":"validation failed","errors":[{"message":"expected required property text"}]}"#;
+        assert_eq!(
+            format_api_error_body(validation),
+            "validation failed: expected required property text"
+        );
+    }
 
     #[test]
     fn brb_start_request_body_always_includes_required_text_field() -> Result<(), serde_json::Error>

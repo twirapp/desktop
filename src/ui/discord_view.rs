@@ -45,7 +45,7 @@ impl TwirDesktopApp {
             .overflow_hidden()
             .child(header)
             .children(
-                self.render_banner()
+                self.render_banner(cx)
                     .map(|banner| div().px_6().pt_3().flex_shrink_0().child(banner)),
             )
             .child(
@@ -342,7 +342,7 @@ impl TwirDesktopApp {
             .overflow_hidden()
             .child(header)
             .children(
-                self.render_banner()
+                self.render_banner(cx)
                     .map(|banner| div().px_6().pt_3().flex_shrink_0().child(banner)),
             )
             .child(
