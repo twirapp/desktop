@@ -697,6 +697,7 @@ impl Render for MiniPlayerView {
 
         div()
             .id("mini-player-root")
+            .window_control_area(WindowControlArea::Drag)
             .relative()
             .size_full()
             .bg(linear_gradient(
@@ -720,6 +721,7 @@ impl Render for MiniPlayerView {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     if event.click_count >= 2 {
+                        cx.stop_propagation();
                         let persist_pos = this.current_persistable_position(window);
                         if let Some(app) = this.app.upgrade() {
                             app.update(cx, |app, cx| {
@@ -727,6 +729,9 @@ impl Render for MiniPlayerView {
                             });
                         }
                     } else {
+                        // Starts native dragging on macOS/Wayland/X11; on Windows
+                        // `start_window_move()` is a no-op and leaving propagation open lets
+                        // `WM_NCLBUTTONDOWN` over `WindowControlArea::Drag` (`HTCAPTION`) drag.
                         window.start_window_move();
                     }
                 }),
