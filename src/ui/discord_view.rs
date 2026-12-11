@@ -20,16 +20,11 @@ impl TwirDesktopApp {
             "Discord Presence",
             "Broadcast live Listening status and progress bar directly over local Discord IPC.",
             Some(
-                action_btn(
-                    "save-discord-settings",
-                    BtnVariant::Primary,
-                    Some("check"),
-                    "Save Settings",
-                    cx.listener(|this, _, _, cx| {
-                        this.save_discord_and_app_settings(cx);
-                    }),
-                )
-                .into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(theme::ink_muted())
+                    .child("Saved automatically")
+                    .into_any_element(),
             ),
         );
 
@@ -318,16 +313,11 @@ impl TwirDesktopApp {
             "Settings",
             "Account session, OBS video overlay, native media engine, and updates.",
             Some(
-                action_btn(
-                    "save-app-settings",
-                    BtnVariant::Primary,
-                    Some("check"),
-                    "Save Settings",
-                    cx.listener(|this, _, _, cx| {
-                        this.save_discord_and_app_settings(cx);
-                    }),
-                )
-                .into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(theme::ink_muted())
+                    .child("Saved automatically")
+                    .into_any_element(),
             ),
         );
 
@@ -986,7 +976,7 @@ impl TwirDesktopApp {
     }
 }
 
-fn render_youtube_cookies_guide(cx: &mut Context<TwirDesktopApp>) -> Div {
+pub(crate) fn render_youtube_cookies_guide(cx: &mut Context<TwirDesktopApp>) -> Div {
     let step = |num: &'static str, title: &'static str, body: &'static str| {
         div()
             .flex()
@@ -1098,7 +1088,7 @@ fn render_youtube_cookies_guide(cx: &mut Context<TwirDesktopApp>) -> Div {
         )
 }
 
-fn overlay_url_row(
+pub(crate) fn overlay_url_row(
     id: &'static str,
     label: &'static str,
     url: &str,

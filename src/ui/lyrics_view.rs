@@ -39,20 +39,32 @@ pub enum LyricsLoadState {
 impl TwirDesktopApp {
     /// Returns the currently active and next synced lyric lines (for both Cinema Mode & OBS overlay).
     pub(crate) fn current_synced_lyric_pair(&self) -> (Option<String>, Option<String>) {
+        let (_, active, next) = self.current_synced_lyric_triplet();
+        (active, next)
+    }
+
+    /// Returns `(previous, active, next)` synced lyric lines for the inline Broadcast Stage mini-lyrics block.
+    pub(crate) fn current_synced_lyric_triplet(
+        &self,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         let LyricsLoadState::Loaded { track, .. } = &self.lyrics_state else {
-            return (None, None);
+            return (None, None, None);
         };
         if !track.has_synced() {
-            return (None, None);
+            return (None, None, None);
         }
         let pos = self.live_playback_position_secs() + self.lyrics_offset_secs;
         match active_line_index(&track.synced, pos) {
             Some(idx) => {
+                let prev = idx
+                    .checked_sub(1)
+                    .and_then(|i| track.synced.get(i))
+                    .map(|l| l.text.clone());
                 let active = track.synced.get(idx).map(|l| l.text.clone());
                 let next = track.synced.get(idx + 1).map(|l| l.text.clone());
-                (active, next)
+                (prev, active, next)
             }
-            None => (None, track.synced.first().map(|l| l.text.clone())),
+            None => (None, None, track.synced.first().map(|l| l.text.clone())),
         }
     }
 

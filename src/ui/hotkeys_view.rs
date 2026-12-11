@@ -15,7 +15,13 @@ impl TwirDesktopApp {
         let header_actions = div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::ink_muted())
+                    .child("Saved automatically"),
+            )
             .child(action_btn(
                 "reset-hotkeys-defaults",
                 BtnVariant::Ghost,
@@ -23,15 +29,6 @@ impl TwirDesktopApp {
                 "Reset Defaults",
                 cx.listener(|this, _, window, cx| {
                     this.reset_hotkeys_defaults(window, cx);
-                }),
-            ))
-            .child(action_btn(
-                "save-hotkeys",
-                BtnVariant::Primary,
-                Some("check"),
-                "Save Hotkeys",
-                cx.listener(|this, _, _, cx| {
-                    this.save_hotkeys(cx);
                 }),
             ))
             .into_any_element();

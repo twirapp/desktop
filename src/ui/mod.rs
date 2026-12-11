@@ -8,6 +8,8 @@ mod lyrics_view;
 mod mini_player;
 mod player_view;
 mod playlist_view;
+mod quick_actions_popup;
+mod settings_modal;
 mod sr_settings_view;
 mod stream_view;
 pub mod theme;
@@ -17,10 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -33,13 +34,21 @@ use self::mini_player::{
     MINI_PLAYER_HEIGHT, MINI_PLAYER_WIDTH, MiniPlayerSnapshot, MiniPlayerView,
     resolve_mini_player_bounds,
 };
+use self::quick_actions_popup::{
+    QUICK_POPUP_MIN_HEIGHT, QUICK_POPUP_MIN_WIDTH, QuickActionsPopupView, QuickActionsSnapshot,
+    resolve_quick_actions_bounds,
+};
+use self::settings_modal::SettingsCategory;
 
 use crate::autostart;
-use crate::config::{AppConfig, AppStore, CachedUserProfile, PresenceSource, StoredTokens};
+use crate::config::{
+    AppConfig, AppStore, CachedUserProfile, PresenceSource, QuickActionKind, StoredTokens,
+    default_quick_actions,
+};
 use crate::discord_rpc::{DiscordRpcService, DiscordRpcStatus, PresenceTrack};
 use crate::ducking::{DuckingConfig, MicDuckingService};
 use crate::history::TrackHistoryStore;
-use crate::hotkeys::{HotkeyAction, HotkeyConfig, HotkeyService, HotkeysStatus, validate_config};
+use crate::hotkeys::{HotkeyAction, HotkeyConfig, HotkeyService, validate_config};
 use crate::lyrics::{self, LyricsTrack};
 use crate::oauth;
 use crate::obs_ws::{ObsBridgeService, ObsConfig, ObsSnapshot};
@@ -94,6 +103,7 @@ pub struct LaunchOptions {
     pub initial_sr_sub_tab: Option<SongRequestsSubTab>,
     pub open_mini_player: bool,
     pub open_whats_new: bool,
+    pub window_size: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +207,19 @@ pub struct TwirDesktopApp {
     main_window_display_id: Option<DisplayId>,
     pub(crate) mini_player_window: Option<WindowHandle<MiniPlayerView>>,
     mini_player_tx: tokio::sync::watch::Sender<MiniPlayerSnapshot>,
+    pub(crate) quick_actions_popup_window: Option<WindowHandle<QuickActionsPopupView>>,
+    quick_actions_tx: tokio::sync::watch::Sender<QuickActionsSnapshot>,
+    pub(crate) quick_actions_customize_open: bool,
+    pub(crate) settings_modal_open: bool,
+    pub(crate) settings_category: SettingsCategory,
+    pub(crate) settings_search_input: Entity<InputState>,
+    pub(crate) autosave_pending: bool,
+    autosave_sr_gen: u64,
+    autosave_app_gen: u64,
+    autosave_obs_gen: u64,
+    autosave_hotkeys_gen: u64,
+    ignore_sr_input_events: bool,
+    ignore_hotkey_input_events: bool,
     pub(crate) overlay: OverlayServerHandle,
     pub(crate) discord: DiscordRpcService,
     pub(crate) hotkeys: HotkeyService,
@@ -537,6 +560,8 @@ impl TwirDesktopApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter playlist tracks..."));
         let lyrics_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Artist - Song title"));
+        let settings_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
 
         let tr_now_playing_input = cx.new(|cx| InputState::new(window, cx));
         let tr_not_enabled_input = cx.new(|cx| InputState::new(window, cx));
@@ -581,6 +606,88 @@ impl TwirDesktopApp {
             }
         });
 
+        let mut subscriptions = vec![volume_sub, seek_sub, main_bounds_sub];
+        subscriptions.push(cx.subscribe(
+            &settings_search_input,
+            |_this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(
+            cx.subscribe(
+                &channel_id_input,
+                |this, _, event: &InputEvent, cx| match event {
+                    InputEvent::Change => this.schedule_app_autosave(cx),
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.save_discord_and_app_settings_silent(cx);
+                    }
+                    InputEvent::Focus => {}
+                },
+            ),
+        );
+        for obs_in in [&obs_url_input, &obs_password_input] {
+            subscriptions.push(cx.subscribe(
+                obs_in,
+                |this, _, event: &InputEvent, cx| match event {
+                    InputEvent::Change => this.schedule_obs_autosave(cx),
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.autosave_obs_ws_settings(cx);
+                    }
+                    InputEvent::Focus => {}
+                },
+            ));
+        }
+        for hk_in in &hotkey_inputs {
+            subscriptions.push(cx.subscribe(hk_in, |this, _, event: &InputEvent, cx| {
+                if this.ignore_hotkey_input_events {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => this.schedule_hotkeys_autosave(cx),
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.save_hotkeys_silent(cx);
+                    }
+                    InputEvent::Focus => {}
+                }
+            }));
+        }
+        for sr_in in [
+            &sr_max_requests_input,
+            &sr_skip_votes_input,
+            &sr_user_max_input,
+            &sr_user_watch_input,
+            &sr_user_messages_input,
+            &sr_user_follow_input,
+            &sr_song_min_len_input,
+            &sr_song_max_len_input,
+            &sr_song_min_views_input,
+            &tr_now_playing_input,
+            &tr_not_enabled_input,
+            &tr_no_text_input,
+            &tr_online_only_input,
+            &tr_requested_input,
+            &tr_not_found_input,
+            &tr_already_queued_input,
+            &tr_max_len_input,
+            &tr_min_len_input,
+            &tr_min_views_input,
+            &tr_user_max_input,
+            &tr_user_denied_input,
+        ] {
+            subscriptions.push(cx.subscribe(sr_in, |this, _, event: &InputEvent, cx| {
+                if this.ignore_sr_input_events {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => this.schedule_sr_autosave(cx),
+                    InputEvent::Blur => this.save_sr_settings(cx),
+                    InputEvent::Focus | InputEvent::PressEnter { .. } => {}
+                }
+            }));
+        }
+
         cx.spawn(async move |this, cx| {
             let mut sync_elapsed = Duration::from_secs(10);
             let mut tick = UI_TICK_IDLE;
@@ -617,6 +724,7 @@ impl TwirDesktopApp {
                     }
                     app.sync_os_media_controls();
                     app.sync_mini_player_state();
+                    app.sync_quick_actions_popup_state();
                     app.poll_video_frame();
                     app.update_lyrics_animation();
                     app.sync_overlay_state();
@@ -763,6 +871,20 @@ impl TwirDesktopApp {
             let _ = store.save_config(&config);
         }
 
+        let (initial_tab, settings_modal_open, settings_category) = match launch.initial_tab {
+            Some(NavTab::Hotkeys) => (NavTab::SongRequests, true, SettingsCategory::Hotkeys),
+            Some(NavTab::DiscordRpc) => (NavTab::SongRequests, true, SettingsCategory::ObsDiscord),
+            Some(NavTab::AppSettings) => {
+                (NavTab::SongRequests, true, SettingsCategory::YouTubeCookies)
+            }
+            Some(other) => (other, false, SettingsCategory::YouTubeCookies),
+            None => (
+                NavTab::SongRequests,
+                false,
+                SettingsCategory::YouTubeCookies,
+            ),
+        };
+
         let mut app = Self {
             store,
             rt,
@@ -782,11 +904,24 @@ impl TwirDesktopApp {
             main_window_display_id,
             mini_player_window: None,
             mini_player_tx: tokio::sync::watch::channel(MiniPlayerSnapshot::default()).0,
+            quick_actions_popup_window: None,
+            quick_actions_tx: tokio::sync::watch::channel(QuickActionsSnapshot::default()).0,
+            quick_actions_customize_open: false,
+            settings_modal_open,
+            settings_category,
+            settings_search_input,
+            autosave_pending: false,
+            autosave_sr_gen: 0,
+            autosave_app_gen: 0,
+            autosave_obs_gen: 0,
+            autosave_hotkeys_gen: 0,
+            ignore_sr_input_events: false,
+            ignore_hotkey_input_events: false,
             overlay,
             discord,
             hotkeys,
             bg_tx,
-            active_tab: launch.initial_tab.unwrap_or(NavTab::SongRequests),
+            active_tab: initial_tab,
             sr_sub_tab: launch
                 .initial_sr_sub_tab
                 .unwrap_or(SongRequestsSubTab::Playback),
@@ -903,7 +1038,7 @@ impl TwirDesktopApp {
             tr_min_views_input,
             tr_user_max_input,
             tr_user_denied_input,
-            _subscriptions: vec![volume_sub, seek_sub, main_bounds_sub],
+            _subscriptions: subscriptions,
         };
 
         if let Some(url) = app.profile.as_ref().and_then(|p| p.avatar.clone()) {
@@ -1870,33 +2005,6 @@ impl TwirDesktopApp {
             .is_some_and(|lease| lease.output == PlaybackOutput::Desktop && lease.granted)
     }
 
-    pub(crate) fn playback_lease_hint(&self) -> Option<(String, Hsla)> {
-        if !self.signed_in || !self.lease_supported {
-            return None;
-        }
-        let lease = self.playback_lease?;
-        if !self.config.local_audio_enabled {
-            return Some((
-                format!("Twir output: {}", lease.output.label()),
-                theme::ink_muted(),
-            ));
-        }
-        match (lease.output, lease.granted) {
-            (PlaybackOutput::Desktop, true) => Some((
-                "Exclusive Desktop lease active".to_owned(),
-                theme::status_success_text(),
-            )),
-            (PlaybackOutput::Desktop, false) => Some((
-                "Waiting for previous player to stop...".to_owned(),
-                theme::status_warning_text(),
-            )),
-            (other, _) => Some((
-                format!("Active output: {} (muted here)", other.label()),
-                theme::status_warning_text(),
-            )),
-        }
-    }
-
     fn reconcile_local_audio(&mut self) {
         let is_youtube_mode = self
             .sr_settings
@@ -2580,12 +2688,14 @@ impl TwirDesktopApp {
             enabled: self.config.hotkeys.enabled,
             ..HotkeyConfig::default()
         };
+        self.ignore_hotkey_input_events = true;
         for action in HotkeyAction::ALL {
             let value = defaults.binding(action).to_owned();
             self.hotkey_inputs[action.index()].update(cx, |state, cx| {
                 state.set_value(value, window, cx);
             });
         }
+        self.ignore_hotkey_input_events = false;
         self.hotkey_validation_errors.clear();
         self.config.hotkeys = defaults;
         if let Err(err) = self.store.save_config(&self.config) {
@@ -2596,59 +2706,6 @@ impl TwirDesktopApp {
         let status = self.hotkeys.apply_config(&self.config.hotkeys);
         self.banner_error = None;
         self.banner_info = Some(format!("Reset hotkeys to defaults ({}).", status.label()));
-        cx.notify();
-    }
-
-    pub(crate) fn save_hotkeys(&mut self, cx: &mut Context<Self>) {
-        let mut next = HotkeyConfig {
-            enabled: self.config.hotkeys.enabled,
-            ..HotkeyConfig::default()
-        };
-        for action in HotkeyAction::ALL {
-            let raw = self.hotkey_inputs[action.index()]
-                .read(cx)
-                .value()
-                .trim()
-                .to_owned();
-            next.set_binding(action, raw);
-        }
-
-        if let Err(errors) = validate_config(&next) {
-            let count = errors.len();
-            self.hotkey_validation_errors = errors;
-            self.banner_info = None;
-            self.banner_error = Some(format!(
-                "Could not save hotkeys: fix {count} invalid or duplicate shortcut(s) below."
-            ));
-            cx.notify();
-            return;
-        }
-
-        self.hotkey_validation_errors.clear();
-        self.config.hotkeys = next;
-        if let Err(err) = self.store.save_config(&self.config) {
-            self.banner_error = Some(format!("Failed to save config: {err}"));
-            cx.notify();
-            return;
-        }
-
-        let status = self.hotkeys.apply_config(&self.config.hotkeys);
-        let reg_errors = self.hotkeys.binding_errors().len();
-        if reg_errors > 0 {
-            self.banner_info = None;
-            self.banner_error = Some(format!(
-                "Hotkeys saved, but {reg_errors} binding(s) could not be registered by the OS."
-            ));
-        } else {
-            self.banner_error = None;
-            self.banner_info = Some(match &status {
-                HotkeysStatus::Disabled => "Hotkeys saved (currently disabled).".to_owned(),
-                HotkeysStatus::Active(n) => format!("Hotkeys saved — {n} shortcut(s) active."),
-                HotkeysStatus::Unavailable(reason) => {
-                    format!("Hotkeys saved, but unavailable in this session: {reason}")
-                }
-            });
-        }
         cx.notify();
     }
 
@@ -2896,49 +2953,6 @@ impl TwirDesktopApp {
         });
     }
 
-    pub(crate) fn save_discord_and_app_settings(&mut self, cx: &mut Context<Self>) {
-        let raw_channel = self.channel_id_input.read(cx).value().trim().to_owned();
-
-        let channel_id = if raw_channel.is_empty() {
-            None
-        } else {
-            match Uuid::parse_str(&raw_channel) {
-                Ok(id) => Some(id),
-                Err(_) => {
-                    self.banner_error = Some("Invalid Channel UUID format".to_owned());
-                    cx.notify();
-                    return;
-                }
-            }
-        };
-
-        self.config.channel_id = channel_id;
-        self.config.apply_compiled_defaults();
-
-        if let Err(err) = self.store.save_config(&self.config) {
-            self.banner_error = Some(format!("Failed to save config: {err}"));
-            cx.notify();
-            return;
-        }
-
-        self.discord.configure(
-            self.config.discord_rpc_enabled,
-            self.config.resolved_discord_app_id(),
-        );
-
-        let api = self.api.clone();
-        let origin = self.config.normalized_origin();
-        let client_id = self.config.oauth_client_id.clone();
-        self.rt.spawn(async move {
-            api.update_connection(origin, client_id, channel_id).await;
-        });
-
-        self.banner_error = None;
-        self.banner_info = Some("Settings saved.".to_owned());
-        self.reconcile_discord_presence();
-        cx.notify();
-    }
-
     pub(crate) fn resolve_twitch_channel(&mut self, cx: &mut Context<Self>) {
         let platform_id = self.platform_id_input.read(cx).value().trim().to_owned();
         if platform_id.is_empty() {
@@ -3080,7 +3094,7 @@ impl TwirDesktopApp {
         input.update(cx, |state, cx| {
             state.set_value(String::new(), window, cx);
         });
-        cx.notify();
+        self.save_sr_settings(cx);
     }
 
     pub(crate) fn remove_deny_item(
@@ -3101,7 +3115,7 @@ impl TwirDesktopApp {
                 list.remove(idx);
             }
         }
-        cx.notify();
+        self.save_sr_settings(cx);
     }
 
     pub(crate) fn save_sr_settings(&mut self, cx: &mut Context<Self>) {
@@ -3173,6 +3187,7 @@ impl TwirDesktopApp {
             return;
         };
 
+        self.ignore_sr_input_events = true;
         let mut set_val = |entity: &Entity<InputState>, val: String| {
             entity.update(cx, |state, cx| {
                 state.set_value(val, window, cx);
@@ -3218,452 +3233,244 @@ impl TwirDesktopApp {
         set_val(&self.tr_min_views_input, s.translations.song.min_views);
         set_val(&self.tr_user_max_input, s.translations.user.max_requests);
         set_val(&self.tr_user_denied_input, s.translations.user.denied);
+        self.ignore_sr_input_events = false;
     }
 
-    fn render_sidebar(&self, viewport_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let icon_only = viewport_width < 760.0;
-        let sidebar_width = if icon_only {
-            px(64.)
-        } else if viewport_width < 980.0 {
-            px(200.)
-        } else {
-            px(240.)
-        };
-
-        let profile_card = self.render_profile_card(icon_only, cx);
-        let nav_item = |id: &'static str,
+    /// Sleek 54px icon rail: Twir brand mark, Song Requests, Stream & OBS,
+    /// Quick Actions Popup, Mini-Player, and bottom Settings + Account avatar.
+    fn render_sidebar(&self, _viewport_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+        let rail_btn = |id: &'static str,
                         icon_name: &'static str,
-                        label: &'static str,
-                        tab: NavTab| {
-            let active = self.active_tab == tab;
-            let tip: SharedString = label.into();
+                        tip_label: &'static str,
+                        active: bool,
+                        badge_dot: bool,
+                        on_click: ClickHandler| {
+            let tip: SharedString = tip_label.into();
             div()
                 .id(id)
-                .w_full()
-                .h(px(34.))
-                .px(if icon_only { px(0.) } else { px(10.) })
-                .rounded(theme::RADIUS_SM)
+                .relative()
+                .size(px(36.))
+                .rounded(theme::RADIUS_MD)
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(!icon_only, |el| el.justify_start().gap_2())
                 .cursor_pointer()
                 .bg(if active {
-                    theme::bg_muted()
+                    theme::bg_elevated()
                 } else {
                     gpui_kit::transparent_black()
                 })
-                .hover(move |s| if active { s } else { s.bg(theme::bg_hover()) })
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_secondary()
-                })
-                .when(icon_only, |el| {
-                    el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_tab = tab;
-                    if tab == NavTab::SongRequests && this.signed_in && this.sr_settings.is_none() {
-                        this.fetch_sr_settings();
-                    }
-                    cx.notify();
-                }))
+                .hover(move |s| if active { s } else { s.bg(theme::bg_muted()) })
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(move |ev, window, cx| on_click(ev, window, cx))
                 .child(lucide(
                     icon_name,
-                    if icon_only { 17. } else { 15. },
+                    17.,
                     if active {
                         theme::ink_primary()
                     } else {
                         theme::ink_muted()
                     },
                 ))
-                .children((!icon_only).then_some(label))
+                .children(badge_dot.then(|| {
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(theme::primary())
+                }))
         };
 
-        let discord_ok = matches!(self.discord_status, DiscordRpcStatus::Connected { .. });
-        let hotkeys_status = self.hotkeys.status();
-        let hotkeys_ok = hotkeys_status.is_active();
+        let has_update = matches!(self.update_status, UpdateStatus::Available { .. });
+        let qa_popup_open = self.quick_actions_popup_window.is_some();
+        let mini_open = self.mini_player_window.is_some();
+        let sr_active = self.active_tab == NavTab::SongRequests && !self.settings_modal_open;
+        let stream_active = self.active_tab == NavTab::StreamControls && !self.settings_modal_open;
+
+        let avatar_badge = {
+            let initials = self
+                .profile
+                .as_ref()
+                .map(|p| {
+                    let s = if p.display_name.is_empty() {
+                        &p.login
+                    } else {
+                        &p.display_name
+                    };
+                    s.chars().take(2).collect::<String>().to_uppercase()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "TW".to_owned());
+            let tip: SharedString = self
+                .profile
+                .as_ref()
+                .map(|p| format!("{} (@{}) · Account & Settings", p.display_name, p.login))
+                .unwrap_or_else(|| "Account & Settings".to_owned())
+                .into();
+
+            div()
+                .id("rail-profile-avatar")
+                .relative()
+                .size(px(30.))
+                .rounded_full()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_control())
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings_modal(SettingsCategory::AppUpdates, cx);
+                }))
+                .child(if let Some(av) = &self.avatar_image {
+                    img(Arc::clone(av))
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ink_secondary())
+                        .child(initials)
+                        .into_any_element()
+                })
+                .children(self.signed_in.then(|| {
+                    let is_live = self.profile.as_ref().is_some_and(|p| p.is_live);
+                    div()
+                        .absolute()
+                        .bottom(px(-1.))
+                        .right(px(-1.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(if is_live {
+                            theme::status_live()
+                        } else {
+                            rgb(0x3ddc84).into()
+                        })
+                        .border_2()
+                        .border_color(theme::bg_rail())
+                }))
+        };
 
         div()
-            .w(sidebar_width)
+            .w(px(54.))
             .h_full()
             .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .justify_between()
+            .py_3()
             .bg(theme::bg_rail())
             .border_r_1()
             .border_color(theme::border_hairline())
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .px(if icon_only { px(10.) } else { px(12.) })
-                    .pt_2p5()
-                    .pb_2()
-                    // Brand header (exact BetaSidebar h-9 px-1 gap-2)
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .h(px(36.))
-                            .px_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(!icon_only, |el| el.justify_start().gap_2())
-                            .child(
-                                img(Arc::clone(&self.logo_image))
-                                    .size(px(24.))
-                                    .rounded_full(),
-                            )
-                            .children((!icon_only).then(|| {
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::ink_primary())
-                                    .child("Twir")
-                            })),
-                    )
-                    // Navigation items
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(nav_item(
-                                "nav-sr",
-                                "list-music",
-                                "Song Requests",
-                                NavTab::SongRequests,
-                            ))
-                            .child(nav_item(
-                                "nav-stream",
-                                "tv",
-                                "Stream & OBS",
-                                NavTab::StreamControls,
-                            ))
-                            .child(nav_item(
-                                "nav-hotkeys",
-                                "keyboard",
-                                "Hotkeys",
-                                NavTab::Hotkeys,
-                            ))
-                            .child(nav_item(
-                                "nav-discord",
-                                "radio",
-                                "Discord RPC",
-                                NavTab::DiscordRpc,
-                            ))
-                            .child(
-                                nav_item("nav-app", "settings", "Settings", NavTab::AppSettings)
-                                    .children(
-                                        (!icon_only)
-                                            .then(|| {
-                                                matches!(
-                                                    self.update_status,
-                                                    UpdateStatus::Available { .. }
-                                                )
-                                                .then(|| {
-                                                    div()
-                                                        .ml_auto()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(theme::RADIUS_SM)
-                                                        .bg(theme::status_success_bg())
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme::status_success_text())
-                                                        .child("NEW")
-                                                })
-                                            })
-                                            .flatten(),
-                                    ),
-                            ),
-                    ),
-            )
-            // Sidebar Footer (exact BetaSidebarFooter px-3 pt-2.5 pb-3 border-t)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .px(if icon_only { px(8.) } else { px(12.) })
-                    .pt_2p5()
-                    .pb_3()
-                    .border_t_1()
-                    .border_color(theme::border_hairline())
-                    .children((!icon_only).then(|| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .px_1()
-                            .child(sidebar_status_row(
-                                "Discord",
-                                if discord_ok {
-                                    "Connected"
-                                } else if self.config.discord_rpc_enabled {
-                                    "Waiting"
-                                } else {
-                                    "Off"
-                                },
-                                discord_ok,
-                            ))
-                            .child(sidebar_status_row(
-                                "Hotkeys",
-                                &hotkeys_status.short_label(),
-                                hotkeys_ok,
-                            ))
-                            .child(sidebar_status_row(
-                                "Engine",
-                                if self.config.video_enabled {
-                                    "Native Video + Audio"
-                                } else {
-                                    "Native Audio"
-                                },
-                                true,
-                            ))
-                    }))
-                    .children(icon_only.then(|| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_1p5()
-                            .child(div().size(px(6.)).rounded_full().bg(if discord_ok {
-                                theme::status_success()
-                            } else {
-                                theme::status_warning()
-                            }))
-                            .child(div().size(px(6.)).rounded_full().bg(if hotkeys_ok {
-                                theme::status_success()
-                            } else {
-                                theme::status_warning()
-                            }))
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(theme::status_success()),
-                            )
-                    }))
-                    .child(profile_card)
-                    .children((!icon_only).then(|| {
-                        let has_update =
-                            matches!(self.update_status, UpdateStatus::Available { .. });
-                        div()
-                            .id("sidebar-version-whats-new")
-                            .px_1()
-                            .py_0p5()
-                            .rounded(theme::RADIUS_SM)
+                            .id("rail-brand-logo")
+                            .mb_1p5()
+                            .size(px(28.))
+                            .rounded_full()
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .flex()
-                            .items_center()
-                            .justify_between()
+                            .tooltip(|w, cx| {
+                                Tooltip::new(format!("Twir Desktop v{APP_VERSION} — What's New"))
+                                    .build(w, cx)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_whats_new_modal(cx);
                             }))
-                            .child(
-                                div()
-                                    .font_family(theme::mono_font())
-                                    .text_xs()
-                                    .text_color(theme::ink_muted())
-                                    .child(format!("v{APP_VERSION}")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if has_update {
-                                        theme::status_success_text()
-                                    } else {
-                                        theme::ink_muted()
-                                    })
-                                    .child(if has_update {
-                                        "Update available"
-                                    } else {
-                                        "What's New"
-                                    }),
-                            )
-                    })),
+                            .child(img(Arc::clone(&self.logo_image)).size_full().rounded_full()),
+                    )
+                    .child(rail_btn(
+                        "nav-sr",
+                        "music",
+                        "Song Requests",
+                        sr_active,
+                        false,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.settings_modal_open = false;
+                            this.active_tab = NavTab::SongRequests;
+                            if this.signed_in && this.sr_settings.is_none() {
+                                this.fetch_sr_settings();
+                            }
+                            cx.notify();
+                        })),
+                    ))
+                    .child(rail_btn(
+                        "nav-stream",
+                        "tv",
+                        "Stream & OBS",
+                        stream_active,
+                        false,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.settings_modal_open = false;
+                            this.active_tab = NavTab::StreamControls;
+                            cx.notify();
+                        })),
+                    ))
+                    .child(rail_btn(
+                        "nav-qa-popup",
+                        "layout-grid",
+                        if qa_popup_open {
+                            "Close Quick Actions Popup"
+                        } else {
+                            "Pop out Quick Actions"
+                        },
+                        qa_popup_open,
+                        false,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.toggle_quick_actions_popup(cx);
+                        })),
+                    ))
+                    .child(rail_btn(
+                        "nav-mini-player",
+                        "picture-in-picture-2",
+                        if mini_open {
+                            "Close Mini-Player"
+                        } else {
+                            "Open Mini-Player"
+                        },
+                        mini_open,
+                        false,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.toggle_mini_player(cx);
+                        })),
+                    )),
             )
-    }
-
-    fn render_profile_card(&self, icon_only: bool, cx: &mut Context<Self>) -> Div {
-        if !self.signed_in {
-            if icon_only {
-                return div()
-                    .w_full()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(30.))
-                            .rounded_full()
-                            .bg(theme::bg_muted())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(lucide("shield-check", 14., theme::ink_muted())),
-                    );
-            }
-            return div()
-                .w_full()
-                .px_2p5()
-                .py_2()
-                .rounded(theme::RADIUS_SM)
-                .bg(theme::bg_muted())
-                .flex()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    div()
-                        .size(px(28.))
-                        .rounded_full()
-                        .bg(theme::bg_elevated())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(lucide("shield-check", 14., theme::ink_muted())),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::ink_primary())
-                                .child("Not signed in"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::ink_muted())
-                                .child("Connect Twir"),
-                        ),
-                );
-        }
-
-        let display_name = self
-            .profile
-            .as_ref()
-            .map(|p| p.display_name.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.config.channel_label.clone())
-            .unwrap_or_else(|| "Twir Account".to_owned());
-
-        let subtitle = match &self.profile {
-            Some(p) if !p.login.is_empty() => format!("@{}", p.login),
-            Some(p) => p.platform.clone(),
-            None => "Connected".to_owned(),
-        };
-
-        let is_live = self.profile.as_ref().is_some_and(|p| p.is_live);
-        let initial = display_name
-            .chars()
-            .next()
-            .unwrap_or('T')
-            .to_uppercase()
-            .to_string();
-
-        let avatar_el: AnyElement = if let Some(image) = &self.avatar_image {
-            img(Arc::clone(image))
-                .size(px(28.))
-                .rounded_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element()
-        } else {
-            div()
-                .size(px(28.))
-                .rounded_full()
-                .bg(theme::primary())
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::ink_primary())
-                .child(initial)
-                .into_any_element()
-        };
-
-        let avatar_with_live = div()
-            .relative()
-            .size(px(28.))
-            .flex_shrink_0()
-            .child(avatar_el)
-            .children(is_live.then(|| {
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(theme::status_live())
-                    .border_1()
-                    .border_color(theme::bg_muted())
-            }));
-
-        if icon_only {
-            return div()
-                .w_full()
-                .py_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(avatar_with_live);
-        }
-
-        div()
-            .w_full()
-            .px_2p5()
-            .py_2()
-            .rounded(theme::RADIUS_SM)
-            .bg(theme::bg_muted())
-            .flex()
-            .items_center()
-            .gap_2p5()
-            .child(avatar_with_live)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::ink_primary())
-                            .truncate()
-                            .child(display_name),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::ink_muted())
-                            .truncate()
-                            .child(subtitle),
-                    ),
+                    .items_center()
+                    .gap_2()
+                    .child(rail_btn(
+                        "nav-app",
+                        "settings",
+                        "Settings (Ctrl+,)",
+                        self.settings_modal_open,
+                        has_update,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            if this.settings_modal_open {
+                                this.close_settings_modal(cx);
+                            } else {
+                                this.open_settings_modal(this.settings_category, cx);
+                            }
+                        })),
+                    ))
+                    .child(avatar_badge),
             )
-            .child(icon_btn(
-                "sidebar-profile-refresh",
-                "refresh-cw",
-                26.,
-                13.,
-                false,
-                cx.listener(|this, _, _, _| {
-                    this.fetch_user_profile();
-                }),
-            ))
     }
 
     pub(crate) fn render_page_header(
@@ -3830,32 +3637,6 @@ async fn advance_to_next_track(
     let _ = tx.send(BgEvent::RequestImmediateSync);
 }
 
-fn sidebar_status_row(name: &str, value: &str, ok: bool) -> Div {
-    let dot_color = if ok {
-        theme::status_success()
-    } else {
-        theme::status_warning()
-    };
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .text_xs()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().size(px(6.)).rounded_full().bg(dot_color))
-                .child(div().text_color(theme::ink_muted()).child(name.to_owned())),
-        )
-        .child(
-            div()
-                .text_color(theme::ink_secondary())
-                .child(value.to_owned()),
-        )
-}
-
 impl Render for TwirDesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for old in self.retired_video_frames.drain(..) {
@@ -3869,6 +3650,7 @@ impl Render for TwirDesktopApp {
 
         if !self.signed_in && self.active_tab == NavTab::SongRequests {
             return div()
+                .relative()
                 .size_full()
                 .font_family(theme::ui_font())
                 .flex()
@@ -3886,6 +3668,10 @@ impl Render for TwirDesktopApp {
                         .gap_4()
                         .children(self.render_banner())
                         .child(self.render_auth_view(cx)),
+                )
+                .children(
+                    self.settings_modal_open
+                        .then(|| self.render_settings_modal(viewport_width, cx)),
                 );
         }
 
@@ -3903,7 +3689,9 @@ impl Render for TwirDesktopApp {
         }
 
         let page: AnyElement = match self.active_tab {
-            NavTab::SongRequests => self.render_song_requests_page(cx).into_any_element(),
+            NavTab::SongRequests => self
+                .render_song_requests_page(viewport_width, cx)
+                .into_any_element(),
             NavTab::StreamControls => self.render_stream_view(cx).into_any_element(),
             NavTab::Hotkeys => self.render_hotkeys_view(cx).into_any_element(),
             NavTab::DiscordRpc => self.render_discord_view(cx).into_any_element(),
@@ -3919,6 +3707,24 @@ impl Render for TwirDesktopApp {
             .bg(theme::bg_canvas())
             .text_color(theme::ink_primary())
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let k = event.keystroke.key.as_str();
+                if k == ","
+                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                {
+                    if this.settings_modal_open {
+                        this.close_settings_modal(cx);
+                    } else {
+                        this.open_settings_modal(this.settings_category, cx);
+                    }
+                } else if k == "escape" {
+                    if this.settings_modal_open {
+                        this.close_settings_modal(cx);
+                    } else if this.whats_new_open {
+                        this.dismiss_whats_new_modal(cx);
+                    }
+                }
+            }))
             .child(
                 div()
                     .flex_1()
@@ -3941,6 +3747,10 @@ impl Render for TwirDesktopApp {
             .children(
                 self.signed_in
                     .then(|| self.render_player_dock(viewport_width, cx)),
+            )
+            .children(
+                self.settings_modal_open
+                    .then(|| self.render_settings_modal(viewport_width, cx)),
             )
             .children(self.whats_new_open.then(|| self.render_whats_new_modal(cx)))
     }
@@ -4171,6 +3981,453 @@ impl TwirDesktopApp {
         }
         self.config.mini_player_position = Some(pos);
         let _ = self.store.save_config(&self.config);
+    }
+
+    pub(crate) fn toggle_show_mini_lyrics(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.config.show_mini_lyrics = show;
+        let _ = self.store.save_config(&self.config);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_adaptive_stage_tint(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.adaptive_stage_tint = enabled;
+        let _ = self.store.save_config(&self.config);
+        self.sync_quick_actions_popup_state();
+        cx.notify();
+    }
+
+    pub(crate) fn set_quick_actions_visible_count(
+        &mut self,
+        limit: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.quick_actions_visible_count = limit.map(|n| n.max(1));
+        let _ = self.store.save_config(&self.config);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_quick_action(&mut self, action: QuickActionKind, cx: &mut Context<Self>) {
+        if let Some(pos) = self.config.quick_actions.iter().position(|&a| a == action) {
+            self.config.quick_actions.remove(pos);
+        } else {
+            self.config.quick_actions.push(action);
+        }
+        let _ = self.store.save_config(&self.config);
+        self.sync_quick_actions_popup_state();
+        cx.notify();
+    }
+
+    pub(crate) fn move_quick_action(
+        &mut self,
+        action: QuickActionKind,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.config.quick_actions.iter().position(|&a| a == action) else {
+            return;
+        };
+        let target = idx as isize + delta;
+        if target < 0 || (target as usize) >= self.config.quick_actions.len() {
+            return;
+        }
+        self.config.quick_actions.swap(idx, target as usize);
+        let _ = self.store.save_config(&self.config);
+        self.sync_quick_actions_popup_state();
+        cx.notify();
+    }
+
+    pub(crate) fn reset_quick_actions_defaults(&mut self, cx: &mut Context<Self>) {
+        self.config.quick_actions = default_quick_actions();
+        let _ = self.store.save_config(&self.config);
+        self.sync_quick_actions_popup_state();
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_quick_action(&mut self, action: QuickActionKind, cx: &mut Context<Self>) {
+        match action {
+            QuickActionKind::AcceptRequests => {
+                let enabled = self.sr_settings.as_ref().is_some_and(|s| s.enabled);
+                self.toggle_accept_requests(!enabled, cx);
+            }
+            QuickActionKind::AutoDucking => {
+                let enabled = self.config.auto_ducking_enabled;
+                self.toggle_auto_ducking(!enabled, cx);
+            }
+            QuickActionKind::VolumePreset => {
+                let is_game =
+                    self.effective_volume() <= self.config.volume_preset_game.saturating_add(4);
+                self.apply_volume_preset(!is_game, cx);
+            }
+            QuickActionKind::BrbTimer => {
+                let mins = self.config.brb_default_minutes;
+                self.start_brb_timer(mins, cx);
+            }
+            QuickActionKind::ToggleVideo => {
+                let enabled = self.config.video_enabled;
+                self.toggle_video_enabled(!enabled, cx);
+            }
+            QuickActionKind::ToggleMute => {
+                self.toggle_mute(cx);
+            }
+            QuickActionKind::SkipTrack => {
+                self.skip_track();
+            }
+            QuickActionKind::ObsOverlay => {
+                self.copy_overlay_url(false, cx);
+            }
+            QuickActionKind::MiniPlayer => {
+                self.toggle_mini_player(cx);
+            }
+            QuickActionKind::LyricsCinema => {
+                self.toggle_lyrics_cinema(cx);
+            }
+        }
+        self.sync_quick_actions_popup_state();
+    }
+
+    pub(crate) fn build_quick_actions_snapshot(&self) -> QuickActionsSnapshot {
+        QuickActionsSnapshot {
+            actions: self.config.quick_actions.clone(),
+            sr_enabled: self.sr_settings.as_ref().is_some_and(|s| s.enabled),
+            queue_len: self.queue.len(),
+            auto_ducking_enabled: self.config.auto_ducking_enabled,
+            ducking_active: self.ducking.state().is_ducking(),
+            ducking_level: self.config.auto_ducking_level,
+            mic_rms: self.ducking.state().mic_level(),
+            mic_threshold: self.config.auto_ducking_threshold,
+            volume: self.effective_volume(),
+            preset_game: self.config.volume_preset_game,
+            preset_chat: self.config.volume_preset_chat,
+            brb_minutes: self.config.brb_default_minutes,
+            brb_busy: self.brb_busy,
+            video_enabled: self.config.video_enabled,
+            mini_player_open: self.mini_player_window.is_some(),
+            lyrics_open: self.lyrics_cinema_open,
+            is_pinned: self.config.quick_actions_popup_pinned,
+            ambient_color: self.thumb_ambient_color,
+            adaptive_tint: self.config.adaptive_stage_tint,
+        }
+    }
+
+    fn sync_quick_actions_popup_state(&self) {
+        if self.quick_actions_popup_window.is_none() {
+            return;
+        }
+        let _ = self
+            .quick_actions_tx
+            .send(self.build_quick_actions_snapshot());
+    }
+
+    pub(crate) fn persist_quick_actions_popup_geometry(
+        &mut self,
+        pos: Option<(f32, f32)>,
+        size_pair: Option<(f32, f32)>,
+    ) {
+        let mut changed = false;
+        if let Some(p) = pos
+            && p.0.is_finite()
+            && p.1.is_finite()
+        {
+            self.config.quick_actions_popup_position = Some(p);
+            changed = true;
+        }
+        if let Some(s) = size_pair
+            && s.0.is_finite()
+            && s.1.is_finite()
+            && s.0 >= QUICK_POPUP_MIN_WIDTH
+            && s.1 >= QUICK_POPUP_MIN_HEIGHT
+        {
+            self.config.quick_actions_popup_size = Some(s);
+            changed = true;
+        }
+        if changed {
+            let _ = self.store.save_config(&self.config);
+        }
+    }
+
+    pub(crate) fn toggle_quick_actions_popup(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.quick_actions_popup_window.take()
+            && let Ok((pos, size_pair)) = handle.update(cx, |view, window, _| {
+                let geom = view.current_geometry(window);
+                window.remove_window();
+                geom
+            })
+        {
+            self.persist_quick_actions_popup_geometry(pos, Some(size_pair));
+            cx.notify();
+            return;
+        }
+
+        self.open_quick_actions_popup_window(None, None, cx);
+    }
+
+    pub(crate) fn toggle_quick_actions_popup_pin(
+        &mut self,
+        reopen_origin: Option<(f32, f32)>,
+        reopen_size: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.quick_actions_popup_pinned = !self.config.quick_actions_popup_pinned;
+        if let Some(pos) = reopen_origin {
+            self.config.quick_actions_popup_position = Some(pos);
+        }
+        if let Some(sz) = reopen_size {
+            self.config.quick_actions_popup_size = Some(sz);
+        }
+        let _ = self.store.save_config(&self.config);
+
+        let old_handle = self.quick_actions_popup_window.take();
+        if old_handle.is_none() {
+            cx.notify();
+            return;
+        }
+        let weak_app = cx.weak_entity();
+        cx.notify();
+        cx.defer(move |cx| {
+            if let Some(handle) = old_handle {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            let _ = weak_app.update(cx, |this, cx| {
+                this.open_quick_actions_popup_window(reopen_origin, reopen_size, cx);
+            });
+        });
+    }
+
+    fn open_quick_actions_popup_window(
+        &mut self,
+        override_origin: Option<(f32, f32)>,
+        override_size: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .quick_actions_tx
+            .send(self.build_quick_actions_snapshot());
+
+        let displays = cx.displays();
+        let all_visible_bounds: Vec<Bounds<Pixels>> =
+            displays.iter().map(|d| d.visible_bounds()).collect();
+        let preferred_display = self
+            .main_window_display_id
+            .and_then(|id| displays.iter().find(|d| d.id() == id).cloned())
+            .or_else(|| cx.primary_display())
+            .or_else(|| displays.first().cloned());
+        let preferred_visible_bounds = preferred_display.as_ref().map(|d| d.visible_bounds());
+
+        let bounds = resolve_quick_actions_bounds(
+            override_origin.or(self.config.quick_actions_popup_position),
+            override_size.or(self.config.quick_actions_popup_size),
+            &all_visible_bounds,
+            preferred_visible_bounds,
+        );
+        let target_display_id = preferred_display.as_ref().map(|d| d.id());
+        let app_entity = cx.entity();
+        let rx = self.quick_actions_tx.subscribe();
+        let kind = if self.config.quick_actions_popup_pinned {
+            WindowKind::PopUp
+        } else {
+            WindowKind::Normal
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(QUICK_POPUP_MIN_WIDTH), px(QUICK_POPUP_MIN_HEIGHT))),
+            titlebar: None,
+            kind,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: false,
+            display_id: target_display_id,
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_owns_titlebar_drag: true,
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        };
+        match cx.open_window(options, move |window, cx| {
+            cx.new(|cx| QuickActionsPopupView::new(app_entity.clone(), rx.clone(), window, cx))
+        }) {
+            Ok(handle) => {
+                self.quick_actions_popup_window = Some(handle);
+            }
+            Err(err) => {
+                self.banner_error = Some(format!("Could not open Quick Actions popup: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings_modal(
+        &mut self,
+        category: SettingsCategory,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_category = category;
+        self.settings_modal_open = true;
+        cx.notify();
+    }
+
+    pub(crate) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.settings_modal_open = false;
+        cx.notify();
+    }
+
+    fn schedule_sr_autosave(&mut self, cx: &mut Context<Self>) {
+        if !self.signed_in || self.sr_settings.is_none() {
+            return;
+        }
+        self.autosave_sr_gen = self.autosave_sr_gen.wrapping_add(1);
+        let seq = self.autosave_sr_gen;
+        self.autosave_pending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.autosave_sr_gen == seq {
+                    app.autosave_pending = false;
+                    app.save_sr_settings(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_app_autosave(&mut self, cx: &mut Context<Self>) {
+        self.autosave_app_gen = self.autosave_app_gen.wrapping_add(1);
+        let seq = self.autosave_app_gen;
+        self.autosave_pending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.autosave_app_gen == seq {
+                    app.autosave_pending = false;
+                    app.save_discord_and_app_settings_silent(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_discord_and_app_settings_silent(&mut self, cx: &mut Context<Self>) {
+        let raw_channel = self.channel_id_input.read(cx).value().trim().to_owned();
+        let channel_id = if raw_channel.is_empty() {
+            None
+        } else {
+            match Uuid::parse_str(&raw_channel) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    // Wait until the user finishes typing a valid UUID before persisting.
+                    return;
+                }
+            }
+        };
+        if self.config.channel_id == channel_id {
+            return;
+        }
+        self.config.channel_id = channel_id;
+        self.config.apply_compiled_defaults();
+        let _ = self.store.save_config(&self.config);
+        let api = self.api.clone();
+        let origin = self.config.normalized_origin();
+        let client_id = self.config.oauth_client_id.clone();
+        self.rt.spawn(async move {
+            api.update_connection(origin, client_id, channel_id).await;
+        });
+        cx.notify();
+    }
+
+    fn schedule_obs_autosave(&mut self, cx: &mut Context<Self>) {
+        self.autosave_obs_gen = self.autosave_obs_gen.wrapping_add(1);
+        let seq = self.autosave_obs_gen;
+        self.autosave_pending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.autosave_obs_gen == seq {
+                    app.autosave_pending = false;
+                    app.autosave_obs_ws_settings(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn autosave_obs_ws_settings(&mut self, cx: &mut Context<Self>) {
+        let url = self.obs_url_input.read(cx).value().trim().to_owned();
+        let password = self.obs_password_input.read(cx).value().to_string();
+        let normalized_url = if url.is_empty() {
+            "ws://127.0.0.1:4455".to_owned()
+        } else {
+            url
+        };
+        if self.config.obs_ws_url == normalized_url && self.config.obs_ws_password == password {
+            return;
+        }
+        self.config.obs_ws_url = normalized_url;
+        self.config.obs_ws_password = password;
+        let _ = self.store.save_config(&self.config);
+        self.obs.configure(ObsConfig {
+            enabled: self.config.obs_ws_enabled,
+            url: self.config.obs_ws_url.clone(),
+            password: self.config.obs_ws_password.clone(),
+        });
+        cx.notify();
+    }
+
+    fn schedule_hotkeys_autosave(&mut self, cx: &mut Context<Self>) {
+        self.autosave_hotkeys_gen = self.autosave_hotkeys_gen.wrapping_add(1);
+        let seq = self.autosave_hotkeys_gen;
+        self.autosave_pending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.autosave_hotkeys_gen == seq {
+                    app.autosave_pending = false;
+                    app.save_hotkeys_silent(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_hotkeys_silent(&mut self, cx: &mut Context<Self>) {
+        let mut next = HotkeyConfig {
+            enabled: self.config.hotkeys.enabled,
+            ..HotkeyConfig::default()
+        };
+        for action in HotkeyAction::ALL {
+            let raw = self.hotkey_inputs[action.index()]
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned();
+            next.set_binding(action, raw);
+        }
+
+        if let Err(errors) = validate_config(&next) {
+            self.hotkey_validation_errors = errors;
+            cx.notify();
+            return;
+        }
+        self.hotkey_validation_errors.clear();
+        if self.config.hotkeys == next {
+            cx.notify();
+            return;
+        }
+        self.config.hotkeys = next;
+        let _ = self.store.save_config(&self.config);
+        let _ = self.hotkeys.apply_config(&self.config.hotkeys);
+        cx.notify();
     }
 
     pub(crate) fn expand_from_mini_player(
@@ -4910,6 +5167,7 @@ impl TwirDesktopApp {
 
         div()
             .id("whats-new-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(Hsla::from(rgb(0x000000)).opacity(0.68))

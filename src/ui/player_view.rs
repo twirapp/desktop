@@ -12,10 +12,13 @@ use crate::twir_api::{PlaybackOutput, QueueItem};
 
 use super::components::{
     BadgeTone, BtnVariant, action_btn_sm, beta_empty_state, icon_btn, icon_btn_tip, lucide,
-    pill_badge, toggle_switch,
+    pill_badge,
 };
+use super::lyrics_view::LyricsLoadState;
+use super::quick_actions_popup::render_quick_action_tile;
 use super::theme::{self, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 use super::{SongRequestsSubTab, TwirDesktopApp};
+use crate::config::QuickActionKind;
 
 #[derive(Clone)]
 struct QueueDragPayload {
@@ -54,8 +57,51 @@ impl Render for DragGhostView {
 }
 
 impl TwirDesktopApp {
-    pub(crate) fn render_song_requests_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let underline_tab = |id: &'static str, label: &'static str, tab: SongRequestsSubTab| {
+    pub(crate) fn render_song_requests_page(
+        &self,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let narrow = viewport_width < 780.0;
+        let stage_width = if viewport_width < 980.0 { 296.0 } else { 344.0 };
+
+        let right_column = self.render_right_column(cx);
+
+        if narrow {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(self.render_narrow_stage_header(cx))
+                .child(right_column)
+                .child(self.render_narrow_quick_controls_bar(cx));
+        }
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .overflow_hidden()
+            .child(self.render_broadcast_stage_column(stage_width, cx))
+            .child(right_column)
+    }
+
+    fn render_right_column(&self, cx: &mut Context<Self>) -> Div {
+        let queue_count = self.queue.len();
+        let fallback_count = self
+            .fallback_playlist
+            .as_ref()
+            .map(|p| p.total as usize)
+            .unwrap_or(0);
+
+        let underline_tab = |id: &'static str,
+                             label: &'static str,
+                             count: Option<usize>,
+                             tab: SongRequestsSubTab| {
             let active = self.sr_sub_tab == tab;
             div()
                 .id(id)
@@ -64,7 +110,8 @@ impl TwirDesktopApp {
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .text_xs()
+                .gap_1p5()
+                .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if active {
                     theme::ink_primary()
@@ -88,6 +135,13 @@ impl TwirDesktopApp {
                     cx.notify();
                 }))
                 .child(label)
+                .children(count.filter(|&n| n > 0).map(|n| {
+                    div()
+                        .font_family(theme::mono_font())
+                        .text_xs()
+                        .text_color(theme::ink_muted())
+                        .child(n.to_string())
+                }))
                 .children(active.then(|| {
                     div()
                         .absolute()
@@ -100,85 +154,135 @@ impl TwirDesktopApp {
                 }))
         };
 
+        let right_actions: Option<AnyElement> = match self.sr_sub_tab {
+            SongRequestsSubTab::Playback => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon_btn_tip(
+                        "sr-refresh",
+                        "refresh-cw",
+                        28.,
+                        14.,
+                        false,
+                        "Refresh queue",
+                        cx.listener(|this, _, _, _| {
+                            this.trigger_background_sync();
+                        }),
+                    ))
+                    .child(action_btn_sm(
+                        "sr-clear-queue",
+                        BtnVariant::Secondary,
+                        Some("trash"),
+                        "Clear",
+                        cx.listener(|this, _, _, _| {
+                            this.clear_queue();
+                        }),
+                    ))
+                    .into_any_element(),
+            ),
+            SongRequestsSubTab::History => Some(
+                action_btn_sm(
+                    "history-clear-btn",
+                    BtnVariant::Secondary,
+                    Some("trash"),
+                    "Clear History",
+                    cx.listener(|this, _, _, cx| {
+                        this.clear_track_history(cx);
+                    }),
+                )
+                .into_any_element(),
+            ),
+            SongRequestsSubTab::Playlist | SongRequestsSubTab::Settings => None,
+        };
+
         let tabs_bar = div()
-            .h(px(36.))
+            .w_full()
+            .h(px(46.))
+            .px_4()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme::border_hairline())
             .flex()
             .items_center()
-            .gap_5()
-            .child(underline_tab(
-                "sr-tab-playback",
-                "Playback",
-                SongRequestsSubTab::Playback,
-            ))
-            .child(underline_tab(
-                "sr-tab-playlist",
-                "Playlist",
-                SongRequestsSubTab::Playlist,
-            ))
-            .child(underline_tab(
-                "sr-tab-history",
-                "History",
-                SongRequestsSubTab::History,
-            ))
-            .child(underline_tab(
-                "sr-tab-settings",
-                "Settings",
-                SongRequestsSubTab::Settings,
-            ))
-            .into_any_element();
-
-        let header = self.render_page_header_with_tabs(
-            "Song Requests",
-            "Requests play on the selected platform — YouTube player or your connected Spotify device.",
-            None,
-            Some(tabs_bar),
-        );
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(underline_tab(
+                        "sr-tab-playback",
+                        "Queue",
+                        Some(queue_count),
+                        SongRequestsSubTab::Playback,
+                    ))
+                    .child(underline_tab(
+                        "sr-tab-playlist",
+                        "Fallback",
+                        (fallback_count > 0).then_some(fallback_count),
+                        SongRequestsSubTab::Playlist,
+                    ))
+                    .child(underline_tab(
+                        "sr-tab-history",
+                        "History",
+                        None,
+                        SongRequestsSubTab::History,
+                    ))
+                    .child(underline_tab(
+                        "sr-tab-settings",
+                        "Rules",
+                        None,
+                        SongRequestsSubTab::Settings,
+                    )),
+            )
+            .children(right_actions);
 
         let body: AnyElement = match self.sr_sub_tab {
-            SongRequestsSubTab::Playback => self.render_playback_workspace(cx).into_any_element(),
-            SongRequestsSubTab::Playlist => self.render_fallback_playlist_view(cx),
+            SongRequestsSubTab::Playback => self.render_queue_section(cx).into_any_element(),
+            SongRequestsSubTab::Playlist => div()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(self.render_fallback_playlist_view(cx))
+                .into_any_element(),
             SongRequestsSubTab::History => self.render_track_history_view(cx).into_any_element(),
-            SongRequestsSubTab::Settings => self.render_sr_settings_view(cx),
+            SongRequestsSubTab::Settings => div()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(self.render_sr_settings_view(cx))
+                .into_any_element(),
         };
 
         div()
             .flex_1()
-            .h_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .px_6()
-                    .pt_5()
-                    .pb_6()
-                    .overflow_hidden()
-                    .children(self.render_banner())
-                    .child(body),
-            )
-    }
-
-    fn render_playback_workspace(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex_1()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_4()
+            .bg(theme::bg_canvas())
             .overflow_hidden()
-            .child(self.render_now_playing_stage(cx))
-            .child(self.render_queue_section(cx))
+            .child(tabs_bar)
+            .children(
+                self.render_banner()
+                    .map(|b| div().px_4().pt_3().flex_shrink_0().child(b)),
+            )
+            .child(body)
     }
 
-    /// Clean Dashboard Beta Now Playing card with 16:9 media preview, live lease status,
-    /// uniform `h-7` borderless controls, audio output dropdown, and OBS overlay shortcut.
-    fn render_now_playing_stage(&self, cx: &mut Context<Self>) -> Div {
+    /// Left pinned Broadcast Stage column with adaptive cover tint, full-bleed 16:9 video,
+    /// collapsible synced mini-lyrics, and customizable Quick Controls deck.
+    fn render_broadcast_stage_column(&self, width_px: f32, cx: &mut Context<Self>) -> Div {
         let current = self.remote_playback.as_ref();
         let current_queue_item =
             current.and_then(|p| self.queue.iter().find(|item| item.id == p.video_id));
@@ -198,27 +302,13 @@ impl TwirDesktopApp {
         } else if current.is_some_and(|p| !p.video_id.is_empty()) {
             "Playing from fallback playlist".to_owned()
         } else {
-            "Add a song via chat or fallback playlist to start playback.".to_owned()
+            "Add a song via chat or fallback playlist".to_owned()
         };
 
-        let video_url_badge = current
+        let video_url = current
             .map(|p| p.video_id.as_str())
             .filter(|id| !id.is_empty())
-            .map(|id| format!("youtu.be/{id}"));
-
-        let (status_label, status_tone) = match &self.audio_snapshot.status {
-            PlaybackStatus::Playing => ("Playing", BadgeTone::Success),
-            PlaybackStatus::Loading(_) => ("Buffering...", BadgeTone::Accent),
-            PlaybackStatus::Paused => ("Paused", BadgeTone::Warning),
-            PlaybackStatus::Error(_) => ("Audio error", BadgeTone::Danger),
-            PlaybackStatus::Idle => {
-                if current.is_some_and(|p| p.is_playing) {
-                    ("Remote playing", BadgeTone::Neutral)
-                } else {
-                    ("Idle", BadgeTone::Neutral)
-                }
-            }
-        };
+            .map(|id| format!("https://youtu.be/{id}"));
 
         let needs_desktop_takeover = self.lease_supported
             && self.config.local_audio_enabled
@@ -226,25 +316,30 @@ impl TwirDesktopApp {
                 .playback_lease
                 .is_some_and(|l| l.output != PlaybackOutput::Desktop);
 
-        let lease_badge = self.playback_lease_hint().map(|(label, _)| {
-            let tone = match self.playback_lease {
-                Some(l) if l.output == PlaybackOutput::Desktop && l.granted => BadgeTone::Success,
-                Some(_) if self.config.local_audio_enabled => BadgeTone::Warning,
-                _ => BadgeTone::Neutral,
-            };
-            pill_badge(label, tone, true)
-        });
+        let status_pill = match &self.audio_snapshot.status {
+            PlaybackStatus::Loading(_) => Some(pill_badge("Buffering…", BadgeTone::Accent, true)),
+            PlaybackStatus::Error(_) => Some(pill_badge("Audio error", BadgeTone::Danger, true)),
+            _ => None,
+        };
 
-        let show_media_box = self.video_frame.is_some()
-            || self.thumb_image.is_some()
-            || current.is_some_and(|p| !p.video_id.is_empty());
+        let media_h = ((width_px - 28.0) * 9.0 / 16.0).round();
+        let video_active = self.config.video_enabled;
+        let output_device_label = self
+            .config
+            .audio_output_device
+            .clone()
+            .unwrap_or_else(|| "Out".to_owned());
 
         let media_frame = div()
-            .w(px(224.))
-            .h(px(126.))
+            .relative()
+            .w_full()
+            .h(px(media_h))
             .flex_shrink_0()
-            .rounded(RADIUS_MD)
-            .bg(rgb(0x000000))
+            .rounded(RADIUS_LG)
+            .bg(rgb(0x141414))
+            .border_1()
+            .border_color(theme::border_hairline())
+            .shadow(theme::media_shadow())
             .overflow_hidden()
             .flex()
             .items_center()
@@ -260,170 +355,911 @@ impl TwirDesktopApp {
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             } else {
-                lucide("disc-3", 24., theme::ink_muted()).into_any_element()
-            });
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(lucide("disc-3", 28., theme::ink_muted()))
+                    .child(div().text_xs().text_color(theme::ink_muted()).child("Idle"))
+                    .into_any_element()
+            })
+            // Subtle glass corner controls (Video + Output Device)
+            .child(
+                div()
+                    .absolute()
+                    .top_2()
+                    .right_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("stage-toggle-video")
+                            .h(px(26.))
+                            .px_2()
+                            .rounded(RADIUS_SM)
+                            .bg(Hsla::from(rgb(0x0e0e0e)).opacity(0.76))
+                            .border_1()
+                            .border_color(theme::border_control())
+                            .hover(|s| s.bg(Hsla::from(rgb(0x1f1f1f)).opacity(0.92)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if video_active {
+                                theme::ink_primary()
+                            } else {
+                                theme::ink_muted()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_video_enabled(!video_active, cx);
+                            }))
+                            .child(lucide(
+                                if video_active { "video" } else { "video-off" },
+                                12.,
+                                if video_active {
+                                    theme::ink_primary()
+                                } else {
+                                    theme::ink_muted()
+                                },
+                            ))
+                            .child(if video_active { "Video" } else { "Audio" }),
+                    )
+                    .child(self.render_device_dropdown(output_device_label, cx)),
+            );
 
-        let video_active = self.config.video_enabled;
-        let output_device_label = self
-            .config
-            .audio_output_device
-            .clone()
-            .unwrap_or_else(|| "System Default".to_owned());
+        let track_meta = div()
+            .w_full()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_primary())
+                            .child(current_title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::ink_secondary())
+                            .truncate()
+                            .child(requester_line),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(video_url.map(|url| {
+                        icon_btn_tip(
+                            "stage-open-yt",
+                            "external-link",
+                            26.,
+                            13.,
+                            false,
+                            "Open on YouTube",
+                            move |_, _, cx| {
+                                cx.open_url(&url);
+                            },
+                        )
+                    }))
+                    .child(icon_btn_tip(
+                        "stage-copy-obs-overlay",
+                        "tv",
+                        26.,
+                        13.,
+                        self.overlay.viewer_count() > 0,
+                        if self.overlay.viewer_count() > 0 {
+                            "OBS Overlay connected — click to copy URL"
+                        } else {
+                            "Copy OBS Video Overlay URL"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.copy_overlay_url(false, cx);
+                        }),
+                    )),
+            );
+
+        div()
+            .w(px(width_px))
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(theme::border_hairline())
+            .bg(theme::stage_ambient_gradient(
+                self.thumb_ambient_color,
+                self.config.adaptive_stage_tint,
+            ))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("broadcast-stage-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p_3p5()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(media_frame)
+                    .children(needs_desktop_takeover.then(|| {
+                        action_btn_sm(
+                            "take-over-desktop-output",
+                            BtnVariant::Primary,
+                            Some("laptop"),
+                            "Take Over Desktop Audio",
+                            cx.listener(|this, _, _, cx| {
+                                this.claim_desktop_playback_output(cx);
+                            }),
+                        )
+                    }))
+                    .children(status_pill)
+                    .child(track_meta)
+                    .child(self.render_mini_lyrics_block(cx)),
+            )
+            .child(
+                div()
+                    .id("broadcast-stage-quick-dock")
+                    .w_full()
+                    .flex_shrink_0()
+                    .max_h(px(320.))
+                    .px_3p5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme::border_hairline())
+                    .overflow_y_scroll()
+                    .child(self.render_quick_controls_block(cx)),
+            )
+    }
+
+    /// Collapsible 3-line synchronized lyrics block with 1-click Hide / Show persistence.
+    fn render_mini_lyrics_block(&self, cx: &mut Context<Self>) -> Div {
+        if !self.config.show_mini_lyrics {
+            return div()
+                .w_full()
+                .py_2()
+                .border_t_1()
+                .border_b_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme::ink_muted())
+                        .child(lucide("mic-vocal", 12., theme::ink_muted()))
+                        .child("Lyrics hidden"),
+                )
+                .child(
+                    div()
+                        .id("mini-lyrics-show")
+                        .px_2()
+                        .py_0p5()
+                        .rounded(RADIUS_SM)
+                        .hover(|s| s.bg(theme::bg_muted()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(theme::ink_secondary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_show_mini_lyrics(true, cx);
+                        }))
+                        .child(lucide("eye", 12., theme::ink_secondary()))
+                        .child("Show"),
+                );
+        }
+
+        let (prev, active, next) = self.current_synced_lyric_triplet();
+        let lyrics_body: AnyElement = if prev.is_some() || active.is_some() || next.is_some() {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::ink_muted())
+                        .truncate()
+                        .child(prev.unwrap_or_else(|| " ".to_owned())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::ink_primary())
+                        .truncate()
+                        .child(active.unwrap_or_else(|| "♪".to_owned())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::ink_muted())
+                        .truncate()
+                        .child(next.unwrap_or_else(|| " ".to_owned())),
+                )
+                .into_any_element()
+        } else {
+            let status_msg = match &self.lyrics_state {
+                LyricsLoadState::Loading { .. } => "Loading synced lyrics…",
+                LyricsLoadState::Loaded { .. } => "Plain lyrics available — open full view",
+                LyricsLoadState::NotFound { .. } => "No synced lyrics for this track",
+                LyricsLoadState::Error { .. } => "Could not fetch lyrics",
+                LyricsLoadState::Idle => "Start playback to see live lyrics",
+            };
+            div()
+                .text_xs()
+                .text_color(theme::ink_muted())
+                .child(status_msg)
+                .into_any_element()
+        };
 
         div()
             .w_full()
-            .rounded(RADIUS_LG)
-            .bg(theme::bg_card())
+            .py_2p5()
+            .border_t_1()
+            .border_b_1()
+            .border_color(theme::border_hairline())
             .flex()
             .flex_col()
-            // Card Header (`px-4 pt-3.5 pb-3 border-b border-border`)
+            .gap_1p5()
             .child(
                 div()
-                    .px_4()
-                    .pt_3p5()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(theme::border_hairline())
+                    .w_full()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::ink_primary())
-                                    .child("Player"),
-                            )
-                            .child(pill_badge(status_label, status_tone, true))
-                            .children(lease_badge),
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::ink_muted())
+                            .child("Lyrics"),
                     )
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_2()
-                            .children(needs_desktop_takeover.then(|| {
-                                action_btn_sm(
-                                    "take-over-desktop-output",
-                                    BtnVariant::Primary,
-                                    Some("laptop"),
-                                    "Use Desktop Output",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.claim_desktop_playback_output(cx);
-                                    }),
-                                )
-                            }))
-                            .child(action_btn_sm(
-                                "stage-toggle-video",
-                                BtnVariant::Secondary,
-                                Some(if video_active { "video" } else { "video-off" }),
-                                if video_active {
-                                    "Video On"
-                                } else {
-                                    "Video Off"
-                                },
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_video_enabled(!video_active, cx);
-                                }),
-                            ))
-                            .child(self.render_device_dropdown(output_device_label, cx))
-                            .child(action_btn_sm(
-                                "stage-open-lyrics",
-                                BtnVariant::Secondary,
-                                Some("mic-vocal"),
-                                "Lyrics",
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("mini-lyrics-open-full")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(RADIUS_SM)
+                                    .hover(|s| s.bg(theme::bg_muted()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(theme::ink_secondary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_lyrics_cinema(cx);
+                                    }))
+                                    .child("Open full"),
+                            )
+                            .child(icon_btn_tip(
+                                "mini-lyrics-hide",
+                                "eye-off",
+                                22.,
+                                12.,
+                                false,
+                                "Hide mini lyrics",
                                 cx.listener(|this, _, _, cx| {
-                                    this.toggle_lyrics_cinema(cx);
-                                }),
-                            ))
-                            .child(action_btn_sm(
-                                "stage-copy-obs-overlay",
-                                BtnVariant::Secondary,
-                                Some("tv"),
-                                if self.overlay.viewer_count() > 0 {
-                                    "OBS Connected"
-                                } else {
-                                    "OBS Overlay"
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.copy_overlay_url(false, cx);
+                                    this.toggle_show_mini_lyrics(false, cx);
                                 }),
                             )),
                     ),
             )
-            // Card Body (`p-4 gap-4`)
+            .child(lyrics_body)
+    }
+
+    /// Customizable Quick Controls grid on the Broadcast Stage + inline editor + pop-out button.
+    fn render_quick_controls_block(&self, cx: &mut Context<Self>) -> Div {
+        let snap = self.build_quick_actions_snapshot();
+        let popup_open = self.quick_actions_popup_window.is_some();
+        let customizing = self.quick_actions_customize_open;
+
+        let header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(
                 div()
-                    .w_full()
-                    .p_4()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink_muted())
+                    .child("Quick controls"),
+            )
+            .child(
+                div()
                     .flex()
                     .items_center()
-                    .gap_4()
-                    .children(show_media_box.then_some(media_frame))
+                    .gap_1()
+                    .child(icon_btn_tip(
+                        "stage-customize-qa",
+                        if customizing {
+                            "check"
+                        } else {
+                            "sliders-horizontal"
+                        },
+                        24.,
+                        12.,
+                        customizing,
+                        if customizing {
+                            "Done customizing"
+                        } else {
+                            "Customize quick controls"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.quick_actions_customize_open = !this.quick_actions_customize_open;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(icon_btn_tip(
+                        "stage-popout-qa",
+                        "external-link",
+                        24.,
+                        12.,
+                        popup_open,
+                        if popup_open {
+                            "Close Quick Actions popup"
+                        } else {
+                            "Pop out adaptive Quick Actions window"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_quick_actions_popup(cx);
+                        }),
+                    )),
+            );
+
+        let visible_actions = self.config.visible_stage_quick_actions();
+        let hidden_count = snap.actions.len().saturating_sub(visible_actions.len());
+
+        let content: AnyElement = if customizing {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.render_quick_actions_limit_row("stage-qa-limit", cx))
+                .child(self.render_quick_actions_customizer("stage-qa", cx))
+                .into_any_element()
+        } else if visible_actions.is_empty() {
+            div()
+                .p_3()
+                .rounded(RADIUS_MD)
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .text_color(theme::ink_muted())
+                .child("No quick controls selected")
+                .child(action_btn_sm(
+                    "stage-qa-pick-btn",
+                    BtnVariant::Secondary,
+                    None,
+                    "Customize",
+                    cx.listener(|this, _, _, cx| {
+                        this.quick_actions_customize_open = true;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        } else {
+            let mut rows = div().w_full().flex().flex_col().gap_2();
+            for (r_idx, pair) in visible_actions.chunks(2).enumerate() {
+                let mut row = div().w_full().flex().items_stretch().gap_2();
+                for (c_idx, &action) in pair.iter().enumerate() {
+                    row = row.child(render_quick_action_tile(
+                        ("stage-qa-tile", r_idx * 4 + c_idx),
+                        action,
+                        &snap,
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.trigger_quick_action(action, cx);
+                        }),
+                    ));
+                }
+                if pair.len() == 1 {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                rows = rows.child(row);
+            }
+            if hidden_count > 0 {
+                rows = rows.child(
+                    div()
+                        .id("stage-qa-show-all-hint")
+                        .pt_0p5()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(theme::ink_muted())
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::ink_secondary()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_quick_actions_visible_count(None, cx);
+                        }))
+                        .child(format!("+{hidden_count} more enabled"))
+                        .child("Show all"),
+                );
+            }
+            rows.into_any_element()
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(header)
+            .child(content)
+    }
+
+    /// Compact control allowing the user to pick how many quick actions appear inline (`1..N` or `All`).
+    pub(crate) fn render_quick_actions_limit_row(
+        &self,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let current = self.config.quick_actions_visible_count;
+        let is_all = current.is_none();
+        let display_num = current.unwrap_or(self.config.quick_actions.len().max(1));
+
+        div()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .rounded(RADIUS_SM)
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_hairline())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::ink_secondary())
+                    .child("Visible on screen"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(icon_btn_tip(
+                        (id_prefix, 0usize),
+                        "minus",
+                        22.,
+                        11.,
+                        false,
+                        "Show fewer",
+                        cx.listener(move |this, _, _, cx| {
+                            let next = display_num.saturating_sub(1).max(1);
+                            this.set_quick_actions_visible_count(Some(next), cx);
+                        }),
+                    ))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .rounded(RADIUS_MD)
-                            .bg(theme::bg_canvas())
-                            .px_3p5()
-                            .py_3()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(lucide("music", 14., theme::ink_muted()))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::ink_primary())
-                                            .truncate()
-                                            .child(current_title),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(theme::ink_muted())
-                                            .truncate()
-                                            .child(requester_line),
-                                    )
-                                    .children(video_url_badge.map(|url| {
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_family(theme::mono_font())
-                                            .text_xs()
-                                            .text_color(theme::ink_muted())
-                                            .child(url)
-                                    })),
-                            ),
+                            .min_w(px(28.))
+                            .text_center()
+                            .font_family(theme::mono_font())
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::ink_primary())
+                            .child(if is_all {
+                                "All".to_owned()
+                            } else {
+                                display_num.to_string()
+                            }),
+                    )
+                    .child(icon_btn_tip(
+                        (id_prefix, 1usize),
+                        "plus",
+                        22.,
+                        11.,
+                        false,
+                        "Show more",
+                        cx.listener(move |this, _, _, cx| {
+                            let next = display_num.saturating_add(1);
+                            this.set_quick_actions_visible_count(Some(next), cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id((id_prefix, 2usize))
+                            .ml_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(RADIUS_SM)
+                            .bg(if is_all {
+                                theme::bg_elevated()
+                            } else {
+                                theme::bg_muted()
+                            })
+                            .border_1()
+                            .border_color(if is_all {
+                                theme::border_control()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if is_all {
+                                theme::ink_primary()
+                            } else {
+                                theme::ink_secondary()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_all {
+                                    this.set_quick_actions_visible_count(Some(4), cx);
+                                } else {
+                                    this.set_quick_actions_visible_count(None, cx);
+                                }
+                            }))
+                            .child("All"),
                     ),
             )
     }
 
-    fn render_device_dropdown(&self, output_device_label: String, cx: &mut Context<Self>) -> Div {
+    /// Reusable quick-action toggle & reorder list used in both Stage customizer and Settings modal.
+    pub(crate) fn render_quick_actions_customizer(
+        &self,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let enabled = &self.config.quick_actions;
+        let mut list = div().w_full().flex().flex_col().gap_1();
+
+        for (idx, &action) in QuickActionKind::ALL.iter().enumerate() {
+            let pos = enabled.iter().position(|&a| a == action);
+            let is_on = pos.is_some();
+            let can_up = pos.is_some_and(|p| p > 0);
+            let can_down = pos.is_some_and(|p| p + 1 < enabled.len());
+
+            list = list.child(
+                div()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(RADIUS_SM)
+                    .bg(if is_on {
+                        theme::bg_muted()
+                    } else {
+                        theme::bg_card()
+                    })
+                    .border_1()
+                    .border_color(if is_on {
+                        theme::border_control()
+                    } else {
+                        theme::border_hairline()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id((id_prefix, idx * 4))
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_quick_action(action, cx);
+                            }))
+                            .child(lucide(
+                                action.icon(),
+                                13.,
+                                if is_on {
+                                    theme::ink_primary()
+                                } else {
+                                    theme::ink_muted()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_on {
+                                                theme::ink_primary()
+                                            } else {
+                                                theme::ink_secondary()
+                                            })
+                                            .truncate()
+                                            .child(action.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::ink_muted())
+                                            .truncate()
+                                            .child(action.description()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(can_up.then(|| {
+                                icon_btn_tip(
+                                    (id_prefix, idx * 4 + 1),
+                                    "chevron-up",
+                                    20.,
+                                    11.,
+                                    false,
+                                    "Move up",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.move_quick_action(action, -1, cx);
+                                    }),
+                                )
+                            }))
+                            .children(can_down.then(|| {
+                                icon_btn_tip(
+                                    (id_prefix, idx * 4 + 2),
+                                    "chevron-down",
+                                    20.,
+                                    11.,
+                                    false,
+                                    "Move down",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.move_quick_action(action, 1, cx);
+                                    }),
+                                )
+                            }))
+                            .child(icon_btn_tip(
+                                (id_prefix, idx * 4 + 3),
+                                if is_on { "check" } else { "plus" },
+                                22.,
+                                12.,
+                                is_on,
+                                if is_on {
+                                    "Remove from Quick Controls"
+                                } else {
+                                    "Add to Quick Controls"
+                                },
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_quick_action(action, cx);
+                                }),
+                            )),
+                    ),
+            );
+        }
+
+        list
+    }
+
+    /// Compact stacked stage header rendered when window width < 780px.
+    fn render_narrow_stage_header(&self, cx: &mut Context<Self>) -> Div {
+        let current = self.remote_playback.as_ref();
+        let current_title = current
+            .map(|p| p.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Nothing playing".to_owned());
+        let requester = current
+            .and_then(|p| self.queue.iter().find(|item| item.id == p.video_id))
+            .map(|item| {
+                if item.ordered_by_display_name.is_empty() {
+                    item.ordered_by_name.clone()
+                } else {
+                    item.ordered_by_display_name.clone()
+                }
+            })
+            .unwrap_or_else(|| "Twir Song Requests".to_owned());
+
+        let (_, active_lyric, _) = self.current_synced_lyric_triplet();
+        let show_lyrics = self.config.show_mini_lyrics;
+
+        let thumb: AnyElement = if let Some(frame) = &self.video_frame {
+            img(Arc::clone(frame))
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else if let Some(img_art) = &self.thumb_image {
+            img(Arc::clone(img_art))
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            lucide("disc-3", 20., theme::ink_muted()).into_any_element()
+        };
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px_3()
+            .py_2p5()
+            .border_b_1()
+            .border_color(theme::border_hairline())
+            .bg(theme::stage_ambient_gradient(
+                self.thumb_ambient_color,
+                self.config.adaptive_stage_tint,
+            ))
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .w(px(96.))
+                    .h(px(54.))
+                    .flex_shrink_0()
+                    .rounded(RADIUS_MD)
+                    .bg(rgb(0x141414))
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(thumb),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_primary())
+                            .truncate()
+                            .child(current_title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::ink_muted())
+                            .truncate()
+                            .child(requester),
+                    )
+                    .children((show_lyrics && active_lyric.is_some()).then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(theme::ink_secondary())
+                            .truncate()
+                            .child(active_lyric.unwrap_or_default())
+                    })),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(icon_btn_tip(
+                        "narrow-toggle-lyrics",
+                        if show_lyrics { "eye-off" } else { "eye" },
+                        26.,
+                        13.,
+                        false,
+                        if show_lyrics {
+                            "Hide mini lyrics"
+                        } else {
+                            "Show mini lyrics"
+                        },
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_show_mini_lyrics(!show_lyrics, cx);
+                        }),
+                    ))
+                    .child(icon_btn_tip(
+                        "narrow-popout-qa",
+                        "external-link",
+                        26.,
+                        13.,
+                        self.quick_actions_popup_window.is_some(),
+                        "Pop out Quick Actions",
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_quick_actions_popup(cx);
+                        }),
+                    )),
+            )
+    }
+
+    /// Bottom-docked compact quick controls bar for narrow windows (`< 780px`).
+    fn render_narrow_quick_controls_bar(&self, cx: &mut Context<Self>) -> Div {
+        let visible = self.config.visible_stage_quick_actions();
+        let mut container = div()
+            .w_full()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(theme::border_hairline())
+            .bg(theme::bg_canvas())
+            .flex()
+            .flex_col()
+            .gap_1p5();
+
+        for (r_idx, chunk) in visible.chunks(2).enumerate() {
+            let mut row = div().w_full().flex().items_center().gap_1p5();
+            for (c_idx, &action) in chunk.iter().enumerate() {
+                row = row.child(
+                    div()
+                        .id(("narrow-qa", r_idx * 4 + c_idx))
+                        .flex_1()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(RADIUS_SM)
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .hover(|s| {
+                            s.bg(theme::bg_muted())
+                                .border_color(theme::border_control())
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme::ink_secondary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_quick_action(action, cx);
+                        }))
+                        .child(lucide(action.icon(), 12., theme::ink_muted()))
+                        .child(div().truncate().child(action.label())),
+                );
+            }
+            if chunk.len() == 1 {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            container = container.child(row);
+        }
+        container
+    }
+
+    pub(crate) fn render_device_dropdown(
+        &self,
+        output_device_label: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let open = self.device_dropdown_open;
         let selected = self.config.audio_output_device.as_deref();
 
@@ -576,24 +1412,26 @@ impl TwirDesktopApp {
             .child(
                 div()
                     .id("stage-device-dropdown")
-                    .h(px(28.))
-                    .max_w(px(210.))
-                    .px_2p5()
+                    .h(px(26.))
+                    .max_w(px(140.))
+                    .px_2()
                     .rounded(RADIUS_SM)
                     .bg(if open {
                         theme::bg_elevated()
                     } else {
-                        theme::bg_muted()
+                        Hsla::from(rgb(0x0e0e0e)).opacity(0.76)
                     })
+                    .border_1()
+                    .border_color(theme::border_control())
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::bg_elevated()))
+                    .hover(|s| s.bg(Hsla::from(rgb(0x1f1f1f)).opacity(0.92)))
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_device_dropdown(cx);
                     }))
-                    .child(lucide("headphones", 13., theme::ink_secondary()))
+                    .child(lucide("headphones", 12., theme::ink_secondary()))
                     .child(
                         div()
                             .flex_1()
@@ -604,112 +1442,42 @@ impl TwirDesktopApp {
                             .truncate()
                             .child(output_device_label),
                     )
-                    .child(lucide("chevron-down", 13., theme::ink_muted())),
+                    .child(lucide("chevron-down", 12., theme::ink_muted())),
             )
             .children(dropdown_menu)
     }
 
     fn render_queue_section(&self, cx: &mut Context<Self>) -> Div {
         let total_secs: i64 = self.queue.iter().map(|q| q.duration_seconds.max(0)).sum();
-        let accept_requests = self.sr_settings.as_ref().is_some_and(|s| s.enabled);
 
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .rounded(RADIUS_LG)
-            .bg(theme::bg_card())
             .overflow_hidden()
-            // Exact `song-requests-queue-beta.vue` header (`px-4 pt-3.5 pb-3 border-b border-border`)
+            .child(self.render_queue_list(cx))
             .child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .px_4()
-                    .pt_3p5()
-                    .pb_3()
-                    .border_b_1()
+                    .py_2()
+                    .border_t_1()
                     .border_color(theme::border_hairline())
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::ink_primary())
-                                    .child("Queue"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme::mono_font())
-                                    .text_xs()
-                                    .text_color(theme::ink_muted())
-                                    .child(format!(
-                                        "{} tracks · {}",
-                                        self.queue.len(),
-                                        format_secs(total_secs)
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::ink_secondary())
-                                            .child("Accept requests"),
-                                    )
-                                    .child(toggle_switch(
-                                        "queue-accept-requests",
-                                        accept_requests,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.toggle_accept_requests(!accept_requests, cx);
-                                        }),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(icon_btn(
-                                        "sr-refresh",
-                                        "refresh-cw",
-                                        28.,
-                                        14.,
-                                        false,
-                                        cx.listener(|this, _, _, _| {
-                                            this.trigger_background_sync();
-                                        }),
-                                    ))
-                                    .child(action_btn_sm(
-                                        "sr-clear-queue",
-                                        BtnVariant::Secondary,
-                                        Some("trash"),
-                                        "Clear",
-                                        cx.listener(|this, _, _, _| {
-                                            this.clear_queue();
-                                        }),
-                                    )),
-                            ),
-                    ),
+                    .text_xs()
+                    .text_color(theme::ink_muted())
+                    .child(format!(
+                        "{} track{} · {}",
+                        self.queue.len(),
+                        if self.queue.len() == 1 { "" } else { "s" },
+                        format_secs(total_secs)
+                    ))
+                    .child("Drag rows to reorder"),
             )
-            .child(self.render_queue_list(cx))
     }
 
     fn render_queue_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -718,6 +1486,8 @@ impl TwirDesktopApp {
         if self.queue.is_empty() {
             return div()
                 .flex_1()
+                .min_h_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -936,10 +1706,13 @@ impl TwirDesktopApp {
             _ => live_position_secs,
         };
 
+        let ultra_compact = viewport_width < 640.0;
         let compact = viewport_width < 760.0;
         let medium = !compact && viewport_width < 980.0;
 
-        let dock_px = if compact {
+        let dock_px = if ultra_compact {
+            px(10.)
+        } else if compact {
             px(12.)
         } else if medium {
             px(16.)
@@ -961,9 +1734,11 @@ impl TwirDesktopApp {
             px(220.)
         };
         let thumb_size = if compact { px(34.) } else { px(40.) };
-        let time_min_w = if compact { px(34.) } else { px(42.) };
-        let volume_slider_w = if compact {
-            px(58.)
+        let time_min_w = if compact { px(32.) } else { px(42.) };
+        let volume_slider_w = if ultra_compact {
+            px(64.)
+        } else if compact {
+            px(62.)
         } else if medium {
             px(72.)
         } else {
@@ -1040,8 +1815,8 @@ impl TwirDesktopApp {
             .justify_between()
             .gap(dock_gap)
             .overflow_hidden()
-            // Left: mini artwork + track title
-            .child(
+            // Left: mini artwork + track title (hidden on ultra-narrow windows to keep seek + volume unclipped)
+            .children((!ultra_compact).then(|| {
                 div()
                     .w(track_width)
                     .min_w(px(110.))
@@ -1073,8 +1848,8 @@ impl TwirDesktopApp {
                                     .truncate()
                                     .child(requester),
                             ),
-                    ),
-            )
+                    )
+            }))
             // Center: transport buttons + timeline scrubber
             .child(
                 div()
@@ -1181,21 +1956,23 @@ impl TwirDesktopApp {
                     .items_center()
                     .justify_end()
                     .gap(right_gap)
-                    .child(icon_btn_tip(
-                        "dock-mini-player",
-                        "picture-in-picture-2",
-                        right_btn_size,
-                        14.,
-                        self.mini_player_window.is_some(),
-                        if self.mini_player_window.is_some() {
-                            "Close Mini-Player"
-                        } else {
-                            "Open Always-on-Top Mini-Player"
-                        },
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_mini_player(cx);
-                        }),
-                    ))
+                    .children((!ultra_compact).then(|| {
+                        icon_btn_tip(
+                            "dock-mini-player",
+                            "picture-in-picture-2",
+                            right_btn_size,
+                            14.,
+                            self.mini_player_window.is_some(),
+                            if self.mini_player_window.is_some() {
+                                "Close Mini-Player"
+                            } else {
+                                "Open Always-on-Top Mini-Player"
+                            },
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_mini_player(cx);
+                            }),
+                        )
+                    }))
                     .child(icon_btn_tip(
                         "dock-lyrics-cinema",
                         "mic-vocal",
@@ -1207,28 +1984,32 @@ impl TwirDesktopApp {
                             this.toggle_lyrics_cinema(cx);
                         }),
                     ))
-                    .child(icon_btn_tip(
-                        "dock-queue-drawer",
-                        "list-music",
-                        right_btn_size,
-                        14.,
-                        self.lyrics_cinema_open && self.lyrics_queue_open,
-                        queue_tip,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_cinema_queue(cx);
-                        }),
-                    ))
-                    .child(icon_btn_tip(
-                        "dock-local-audio",
-                        "laptop",
-                        right_btn_size,
-                        14.,
-                        local_on,
-                        desktop_audio_tip,
-                        cx.listener(move |this, _, _, cx| {
-                            this.toggle_local_audio(!local_on, cx);
-                        }),
-                    ))
+                    .children((!ultra_compact).then(|| {
+                        icon_btn_tip(
+                            "dock-queue-drawer",
+                            "list-music",
+                            right_btn_size,
+                            14.,
+                            self.lyrics_cinema_open && self.lyrics_queue_open,
+                            queue_tip,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_cinema_queue(cx);
+                            }),
+                        )
+                    }))
+                    .children((!ultra_compact).then(|| {
+                        icon_btn_tip(
+                            "dock-local-audio",
+                            "laptop",
+                            right_btn_size,
+                            14.,
+                            local_on,
+                            desktop_audio_tip,
+                            cx.listener(move |this, _, _, cx| {
+                                this.toggle_local_audio(!local_on, cx);
+                            }),
+                        )
+                    }))
                     .child(icon_btn_tip(
                         "dock-mute",
                         vol_icon,
@@ -1411,50 +2192,7 @@ impl TwirDesktopApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .rounded(RADIUS_LG)
-            .bg(theme::bg_card())
             .overflow_hidden()
-            .child(
-                div()
-                    .px_4()
-                    .pt_3p5()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(theme::border_hairline())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::ink_primary())
-                                    .child("Recently Played"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme::mono_font())
-                                    .text_xs()
-                                    .text_color(theme::ink_muted())
-                                    .child(format!("{count} tracks")),
-                            ),
-                    )
-                    .child(action_btn_sm(
-                        "history-clear-btn",
-                        BtnVariant::Secondary,
-                        Some("trash"),
-                        "Clear History",
-                        cx.listener(|this, _, _, cx| {
-                            this.clear_track_history(cx);
-                        }),
-                    )),
-            )
             .child(body)
     }
 }

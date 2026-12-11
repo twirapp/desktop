@@ -39,23 +39,23 @@ pub fn mono_font() -> &'static str {
     "JetBrains Mono"
 }
 
-// Radii (exact Twir Dashboard Beta scale: --radius 4px, --beta-radius-md 6px, --beta-radius-lg 8px)
-pub const RADIUS_SM: Pixels = px(4.);
-pub const RADIUS_MD: Pixels = px(6.);
-pub const RADIUS_LG: Pixels = px(8.);
+// Radii (balanced studio scale: 6px controls/thumbs, 8px cards/inputs/tiles, 10px media/modals)
+pub const RADIUS_SM: Pixels = px(6.);
+pub const RADIUS_MD: Pixels = px(8.);
+pub const RADIUS_LG: Pixels = px(10.);
 
-// Surfaces (exact Twir Dashboard Beta neutral dark tokens)
+// Surfaces (pure neutral obsidian dark — zero bluish slate)
 pub fn bg_canvas() -> Hsla {
-    rgb(0x111111).into()
+    rgb(0x0e0e0e).into()
 }
 pub fn bg_rail() -> Hsla {
-    rgb(0x171717).into()
+    rgb(0x121212).into()
 }
 pub fn bg_card() -> Hsla {
     rgb(0x171717).into()
 }
 pub fn bg_dock() -> Hsla {
-    rgb(0x171717).into()
+    rgb(0x121212).into()
 }
 pub fn bg_muted() -> Hsla {
     rgb(0x1f1f1f).into()
@@ -64,35 +64,54 @@ pub fn bg_elevated() -> Hsla {
     rgb(0x262626).into()
 }
 pub fn bg_hover() -> Hsla {
-    Hsla::from(rgb(0x262626)).opacity(0.25)
+    Hsla::from(rgb(0x262626)).opacity(0.45)
 }
 pub fn bg_active_row() -> Hsla {
-    Hsla::from(rgb(0x1f1f1f)).opacity(0.6)
+    rgb(0x1f1f1f).into()
 }
 pub fn bg_input() -> Hsla {
-    rgb(0x1f1f1f).into()
+    rgb(0x171717).into()
 }
 
-// Borders (exact Twir Beta tokens)
+/// Subtle adaptive top-to-bottom cover tint for the Broadcast Stage (ytm-rs style).
+pub fn stage_ambient_gradient(ambient: Option<Hsla>, enabled: bool) -> Background {
+    if !enabled {
+        return bg_canvas().into();
+    }
+    let Some(mut tint) = ambient else {
+        return bg_canvas().into();
+    };
+    tint.s = tint.s.clamp(0.18, 0.52);
+    tint.l = tint.l.clamp(0.24, 0.42);
+    let top = Hsla { a: 0.24, ..tint }.blend(bg_canvas());
+    let mid = Hsla { a: 0.08, ..tint }.blend(bg_canvas());
+    linear_gradient(
+        180.,
+        linear_color_stop(top, 0.0),
+        linear_color_stop(mid, 0.42),
+    )
+}
+
+// Borders (subtle crisp hairlines)
 pub fn border_hairline() -> Hsla {
-    rgb(0x1f1f1f).into()
+    Hsla::from(rgb(0xffffff)).opacity(0.075)
 }
 pub fn border_control() -> Hsla {
-    Hsla::from(rgb(0xffffff)).opacity(0.14)
+    Hsla::from(rgb(0xffffff)).opacity(0.13)
 }
 pub fn border_popover() -> Hsla {
-    rgb(0x2e2e2e).into()
+    rgb(0x2a2a2a).into()
 }
 
-// Ink hierarchy (exact Twir Beta tokens)
+// Ink hierarchy
 pub fn ink_primary() -> Hsla {
-    rgb(0xffffff).into()
+    rgb(0xf5f5f5).into()
 }
 pub fn ink_secondary() -> Hsla {
-    rgb(0xbfbfbf).into()
+    rgb(0xa8a8a8).into()
 }
 pub fn ink_muted() -> Hsla {
-    rgb(0x949494).into()
+    rgb(0x6e6e6e).into()
 }
 
 // Brand & semantic accents (exact Twir Beta tokens)

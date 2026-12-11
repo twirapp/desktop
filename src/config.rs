@@ -55,6 +55,96 @@ pub enum PresenceSource {
     SystemMedia,
 }
 
+/// Configurable one-click actions shown in the Broadcast Stage Quick Controls
+/// and in the standalone adaptive Quick Actions popup window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickActionKind {
+    AcceptRequests,
+    AutoDucking,
+    VolumePreset,
+    BrbTimer,
+    ToggleVideo,
+    ToggleMute,
+    SkipTrack,
+    ObsOverlay,
+    MiniPlayer,
+    LyricsCinema,
+}
+
+impl QuickActionKind {
+    pub const ALL: [Self; 10] = [
+        Self::AcceptRequests,
+        Self::AutoDucking,
+        Self::VolumePreset,
+        Self::BrbTimer,
+        Self::ToggleVideo,
+        Self::ToggleMute,
+        Self::SkipTrack,
+        Self::ObsOverlay,
+        Self::MiniPlayer,
+        Self::LyricsCinema,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AcceptRequests => "Requests",
+            Self::AutoDucking => "Auto-Duck",
+            Self::VolumePreset => "Volume",
+            Self::BrbTimer => "BRB Timer",
+            Self::ToggleVideo => "Video",
+            Self::ToggleMute => "Mute",
+            Self::SkipTrack => "Skip Track",
+            Self::ObsOverlay => "OBS Overlay",
+            Self::MiniPlayer => "Mini-Player",
+            Self::LyricsCinema => "Full Lyrics",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::AcceptRequests => "Open or pause viewer !sr requests in chat",
+            Self::AutoDucking => "Lower music automatically while speaking",
+            Self::VolumePreset => "Switch between Chat and Game volume presets",
+            Self::BrbTimer => "Start Be Right Back countdown on Twir overlay",
+            Self::ToggleVideo => "Enable or pause in-app video decoding",
+            Self::ToggleMute => "Mute or restore music volume immediately",
+            Self::SkipTrack => "Skip the currently playing track",
+            Self::ObsOverlay => "Copy the local OBS Browser Source URL",
+            Self::MiniPlayer => "Open or close the floating Mini-Player window",
+            Self::LyricsCinema => "Open synchronized full-screen Lyrics view",
+        }
+    }
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::AcceptRequests => "list-music",
+            Self::AutoDucking => "mic",
+            Self::VolumePreset => "sliders-horizontal",
+            Self::BrbTimer => "clock",
+            Self::ToggleVideo => "video",
+            Self::ToggleMute => "volume-x",
+            Self::SkipTrack => "skip-forward",
+            Self::ObsOverlay => "tv",
+            Self::MiniPlayer => "picture-in-picture-2",
+            Self::LyricsCinema => "mic-vocal",
+        }
+    }
+}
+
+pub fn default_quick_actions() -> Vec<QuickActionKind> {
+    vec![
+        QuickActionKind::AcceptRequests,
+        QuickActionKind::AutoDucking,
+        QuickActionKind::VolumePreset,
+        QuickActionKind::BrbTimer,
+    ]
+}
+
+fn default_quick_actions_visible_count() -> Option<usize> {
+    Some(4)
+}
+
 /// Cached profile metadata for the signed-in Twir user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedUserProfile {
@@ -155,6 +245,27 @@ pub struct AppConfig {
     /// Global desktop hotkeys configuration.
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
+    /// Ordered list of enabled quick actions displayed in the Stage deck and popup.
+    #[serde(default = "default_quick_actions")]
+    pub quick_actions: Vec<QuickActionKind>,
+    /// Maximum quick actions displayed inline on the main screen (`Some(4)` by default, `None` = show all).
+    #[serde(default = "default_quick_actions_visible_count")]
+    pub quick_actions_visible_count: Option<usize>,
+    /// Show the inline 3-line synchronized Lyrics block on the Broadcast Stage.
+    #[serde(default = "default_true")]
+    pub show_mini_lyrics: bool,
+    /// Blend a subtle cover-derived ambient tint behind the Broadcast Stage.
+    #[serde(default = "default_true")]
+    pub adaptive_stage_tint: bool,
+    /// Keep the standalone Quick Actions popup window pinned always-on-top.
+    #[serde(default = "default_true")]
+    pub quick_actions_popup_pinned: bool,
+    /// Last saved top-left screen coordinates `(x, y)` of the Quick Actions popup window.
+    #[serde(default)]
+    pub quick_actions_popup_position: Option<(f32, f32)>,
+    /// Last saved `(width, height)` of the resizable Quick Actions popup window.
+    #[serde(default)]
+    pub quick_actions_popup_size: Option<(f32, f32)>,
 }
 
 impl Default for AppConfig {
@@ -196,6 +307,13 @@ impl Default for AppConfig {
             update_feed_url: env_or_compiled("TWIR_UPDATE_URL", COMPILED_UPDATE_URL)
                 .unwrap_or_else(|| DEFAULT_RELEASE_REPOSITORY_URL.to_owned()),
             hotkeys: HotkeyConfig::default(),
+            quick_actions: default_quick_actions(),
+            quick_actions_visible_count: default_quick_actions_visible_count(),
+            show_mini_lyrics: true,
+            adaptive_stage_tint: true,
+            quick_actions_popup_pinned: true,
+            quick_actions_popup_position: None,
+            quick_actions_popup_size: None,
         }
     }
 }
@@ -226,6 +344,18 @@ impl AppConfig {
         self.discord_app_id = self.resolved_discord_app_id();
         self.update_feed_url = self.resolved_update_feed_url();
     }
+    /// Returns the quick actions visible inline on the main Broadcast Stage,
+    /// honoring [`Self::quick_actions_visible_count`] (`None` = unlimited / all enabled).
+    pub fn visible_stage_quick_actions(&self) -> &[QuickActionKind] {
+        match self.quick_actions_visible_count {
+            Some(limit) => {
+                let capped = limit.min(self.quick_actions.len());
+                &self.quick_actions[..capped]
+            }
+            None => &self.quick_actions,
+        }
+    }
+
     /// Returns the normalized Twir origin without a trailing slash.
     pub fn normalized_origin(&self) -> String {
         let trimmed = self.twir_origin.trim().trim_end_matches('/');
@@ -618,6 +748,50 @@ mod tests {
         let loaded = store.load_config();
         assert!(!loaded.mini_player_pinned);
         assert_eq!(loaded.mini_player_position, Some((1480.5, 912.0)));
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_deck_config_defaults_and_roundtrip() -> Result<()> {
+        let legacy: AppConfig = serde_json::from_str("{}")?;
+        assert!(legacy.show_mini_lyrics);
+        assert!(legacy.adaptive_stage_tint);
+        assert!(legacy.quick_actions_popup_pinned);
+        assert_eq!(legacy.quick_actions, default_quick_actions());
+        assert_eq!(legacy.quick_actions_visible_count, Some(4));
+        assert_eq!(legacy.visible_stage_quick_actions().len(), 4);
+        assert_eq!(legacy.quick_actions_popup_position, None);
+        assert_eq!(legacy.quick_actions_popup_size, None);
+
+        let dir = tempdir()?;
+        let store = AppStore::from_dirs(dir.path().join("cfg"), dir.path().join("data"))?;
+        let cfg = AppConfig {
+            show_mini_lyrics: false,
+            adaptive_stage_tint: false,
+            quick_actions: vec![
+                QuickActionKind::SkipTrack,
+                QuickActionKind::ToggleMute,
+                QuickActionKind::ToggleVideo,
+            ],
+            quick_actions_visible_count: Some(2),
+            quick_actions_popup_pinned: false,
+            quick_actions_popup_position: Some((120.0, 240.0)),
+            quick_actions_popup_size: Some((540.0, 260.0)),
+            ..AppConfig::default()
+        };
+        assert_eq!(cfg.visible_stage_quick_actions().len(), 2);
+        store.save_config(&cfg)?;
+
+        let mut loaded = store.load_config();
+        assert!(!loaded.show_mini_lyrics);
+        assert!(!loaded.adaptive_stage_tint);
+        assert_eq!(loaded.quick_actions_visible_count, Some(2));
+        assert_eq!(loaded.visible_stage_quick_actions().len(), 2);
+        loaded.quick_actions_visible_count = None;
+        assert_eq!(loaded.visible_stage_quick_actions().len(), 3);
+        assert!(!loaded.quick_actions_popup_pinned);
+        assert_eq!(loaded.quick_actions_popup_position, Some((120.0, 240.0)));
+        assert_eq!(loaded.quick_actions_popup_size, Some((540.0, 260.0)));
         Ok(())
     }
 }

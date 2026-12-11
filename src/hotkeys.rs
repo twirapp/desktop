@@ -262,16 +262,8 @@ impl HotkeysStatus {
         }
     }
 
-    /// Compact status value for the sidebar footer.
-    pub fn short_label(&self) -> String {
-        match self {
-            Self::Disabled => "Off".to_owned(),
-            Self::Active(count) => format!("{count} bound"),
-            Self::Unavailable(_) => "Unavailable".to_owned(),
-        }
-    }
-
     /// Returns `true` when hotkeys are enabled and registered cleanly.
+    #[cfg(test)]
     pub const fn is_active(&self) -> bool {
         matches!(self, Self::Active(n) if *n > 0)
     }
@@ -548,6 +540,7 @@ impl HotkeyService {
     }
 
     /// All per-action errors from the last [`Self::apply_config`] call.
+    #[cfg(test)]
     pub fn binding_errors(&self) -> &HashMap<HotkeyAction, String> {
         &self.binding_errors
     }

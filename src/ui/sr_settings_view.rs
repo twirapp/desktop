@@ -204,6 +204,20 @@ impl TwirDesktopApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if self.sr_settings_saving {
+                                                theme::ink_secondary()
+                                            } else {
+                                                theme::ink_muted()
+                                            })
+                                            .child(if self.sr_settings_saving {
+                                                "Saving…"
+                                            } else {
+                                                "Saved automatically"
+                                            }),
+                                    )
                                     .child(action_btn_sm(
                                         "sr-settings-reload",
                                         BtnVariant::Ghost,
@@ -211,19 +225,6 @@ impl TwirDesktopApp {
                                         "Reload",
                                         cx.listener(|this, _, _, _| {
                                             this.fetch_sr_settings();
-                                        }),
-                                    ))
-                                    .child(action_btn(
-                                        "sr-settings-save",
-                                        BtnVariant::Primary,
-                                        Some("check"),
-                                        if self.sr_settings_saving {
-                                            "Saving..."
-                                        } else {
-                                            "Save changes"
-                                        },
-                                        cx.listener(|this, _, _, cx| {
-                                            this.save_sr_settings(cx);
                                         }),
                                     )),
                             ),
@@ -323,7 +324,7 @@ impl TwirDesktopApp {
                 cx.listener(move |this, _, _, cx| {
                     if let Some(s) = this.sr_settings.as_mut() {
                         s.enabled = !enabled;
-                        cx.notify();
+                        this.save_sr_settings(cx);
                     }
                 }),
             ))
@@ -373,7 +374,7 @@ impl TwirDesktopApp {
                                         cx.listener(|this, _, _, cx| {
                                             if let Some(s) = this.sr_settings.as_mut() {
                                                 s.mode = SongRequestMode::Youtube;
-                                                cx.notify();
+                                                this.save_sr_settings(cx);
                                             }
                                         }),
                                     ))
@@ -385,7 +386,7 @@ impl TwirDesktopApp {
                                         cx.listener(|this, _, _, cx| {
                                             if let Some(s) = this.sr_settings.as_mut() {
                                                 s.mode = SongRequestMode::Spotify;
-                                                cx.notify();
+                                                this.save_sr_settings(cx);
                                             }
                                         }),
                                     )),
@@ -549,7 +550,7 @@ impl TwirDesktopApp {
                         cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.sr_settings.as_mut() {
                                 s.accept_only_when_online = !online_only;
-                                cx.notify();
+                                this.save_sr_settings(cx);
                             }
                         }),
                     ))
@@ -561,7 +562,7 @@ impl TwirDesktopApp {
                         cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.sr_settings.as_mut() {
                                 s.announce_play = !announce;
-                                cx.notify();
+                                this.save_sr_settings(cx);
                             }
                         }),
                     ))
@@ -573,7 +574,7 @@ impl TwirDesktopApp {
                         cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.sr_settings.as_mut() {
                                 s.prioritize_channel_points_requests = !prioritize_cp;
-                                cx.notify();
+                                this.save_sr_settings(cx);
                             }
                         }),
                     ))
@@ -585,7 +586,7 @@ impl TwirDesktopApp {
                         cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.sr_settings.as_mut() {
                                 s.player_no_cookie_mode = !no_cookie;
-                                cx.notify();
+                                this.save_sr_settings(cx);
                             }
                         }),
                     ))
@@ -597,7 +598,7 @@ impl TwirDesktopApp {
                         cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.sr_settings.as_mut() {
                                 s.take_song_from_donation_messages = !donations;
-                                cx.notify();
+                                this.save_sr_settings(cx);
                             }
                         }),
                     )),

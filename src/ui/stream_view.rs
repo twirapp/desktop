@@ -332,9 +332,9 @@ impl TwirDesktopApp {
                 )
                 .child(action_btn(
                     "obs-save-connect",
-                    BtnVariant::Primary,
-                    Some("radio"),
-                    "Save & Reconnect",
+                    BtnVariant::Secondary,
+                    Some("refresh-cw"),
+                    "Reconnect",
                     cx.listener(|this, _, _, cx| {
                         this.save_obs_ws_settings(cx);
                     }),

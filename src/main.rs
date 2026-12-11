@@ -66,10 +66,11 @@ fn main() {
             gpui_kit::init(cx);
             ui::theme::apply_beta_theme(cx);
 
-            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            let (init_w, init_h) = launch.window_size.unwrap_or((1180., 760.));
+            let bounds = Bounds::centered(None, size(px(init_w), px(init_h)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(640.), px(520.))),
+                window_min_size: Some(size(px(560.), px(480.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Twir Desktop".into()),
                     ..Default::default()
@@ -131,6 +132,14 @@ fn parse_launch_options() -> ui::LaunchOptions {
             }
             "--mini-player" => opts.open_mini_player = true,
             "--whats-new" => opts.open_whats_new = true,
+            "--size" => {
+                if let Some(raw) = args.next()
+                    && let Some((w_str, h_str)) = raw.split_once('x')
+                    && let (Ok(w), Ok(h)) = (w_str.parse::<f32>(), h_str.parse::<f32>())
+                {
+                    opts.window_size = Some((w.clamp(560., 3840.), h.clamp(480., 2160.)));
+                }
+            }
             _ => {}
         }
     }

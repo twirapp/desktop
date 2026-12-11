@@ -11,25 +11,32 @@ use super::theme::{self, RADIUS_LG, RADIUS_MD};
 impl TwirDesktopApp {
     pub(crate) fn render_auth_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut card = div()
-            .w(px(420.))
+            .w_full()
+            .max_w(px(440.))
             .flex()
             .flex_col()
             .gap_4()
             .p_6()
             .rounded(RADIUS_LG)
             .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_hairline())
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap_3()
                     .child(
                         img(Arc::clone(&self.logo_image))
                             .size(px(36.))
+                            .flex_shrink_0()
                             .rounded_full(),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_0p5()
