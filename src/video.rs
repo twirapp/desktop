@@ -7,7 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -59,7 +59,8 @@ pub async fn run_h264_video_pipeline(
     video: ResolvedVideo,
     start_position_secs: f64,
     clock: Arc<PlaybackClock>,
-    render_ui_video: bool,
+    video_cancelled: Arc<AtomicBool>,
+    render_ui_video: Arc<AtomicBool>,
     video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
     overlay_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
     latest_jpeg_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
@@ -68,12 +69,27 @@ pub async fn run_h264_video_pipeline(
         bail!("video stream missing fragmented MP4 init/index ranges");
     }
 
+    let is_stopped = |clock: &PlaybackClock, vcancel: &AtomicBool| -> bool {
+        clock.is_cancelled() || vcancel.load(Ordering::Relaxed)
+    };
+
+    if is_stopped(&clock, &video_cancelled) {
+        return Ok(());
+    }
+
     let cookie = video.cookie_header.as_deref();
     let header_end = video.init_end.max(video.index_range.1);
-    let header_bytes =
-        fetch_exact_range(&http, &video.url, 0, header_end, &video.user_agent, cookie)
-            .await
-            .context("fetch video init + sidx header")?;
+    let header_bytes = fetch_exact_range(
+        &http,
+        &video.url,
+        0,
+        header_end,
+        &video.user_agent,
+        cookie,
+        &video_cancelled,
+    )
+    .await
+    .context("fetch video init + sidx header")?;
 
     let init_slice = header_bytes
         .get(..=(video.init_end as usize))
@@ -89,9 +105,12 @@ pub async fn run_h264_video_pipeline(
         bail!("video sidx contained no segments");
     }
 
+    // Re-read live audio clock after init fetch so toggling video on mid-track jumps right to the
+    // current playback position instead of starting behind.
+    let live_start = start_position_secs.max(clock.position_secs());
     let start_idx = segments
         .iter()
-        .rposition(|seg| seg.start_secs <= start_position_secs + 0.05)
+        .rposition(|seg| seg.start_secs <= live_start + 0.05)
         .unwrap_or(0);
 
     let rt = tokio::runtime::Handle::current();
@@ -111,7 +130,10 @@ pub async fn run_h264_video_pipeline(
         let mut pts_heap: BinaryHeap<Reverse<u64>> = BinaryHeap::new();
 
         for seg in &segments[start_idx..] {
-            if clock.is_cancelled() {
+            if is_stopped(&clock, &video_cancelled) {
+                break;
+            }
+            if !render_ui_video.load(Ordering::Relaxed) && overlay_frame_tx.receiver_count() == 0 {
                 break;
             }
             let frag = rt.block_on(fetch_exact_range(
@@ -121,20 +143,21 @@ pub async fn run_h264_video_pipeline(
                 seg.byte_end,
                 &video.user_agent,
                 video.cookie_header.as_deref(),
+                &video_cancelled,
             ))?;
-            if clock.is_cancelled() {
+            if is_stopped(&clock, &video_cancelled) {
                 break;
             }
 
             let samples = parse_moof_mdat(&frag, &init)?;
             for sample in samples {
-                if clock.is_cancelled() {
+                if is_stopped(&clock, &video_cancelled) {
                     break;
                 }
-                while clock.is_paused() && !clock.is_cancelled() {
+                while clock.is_paused() && !is_stopped(&clock, &video_cancelled) {
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                if clock.is_cancelled() {
+                if is_stopped(&clock, &video_cancelled) {
                     break;
                 }
 
@@ -170,7 +193,7 @@ pub async fn run_h264_video_pipeline(
                 let now_pos = clock.position_secs();
                 if display_pts_secs > now_pos + 0.005 {
                     let mut wait_secs = display_pts_secs - now_pos;
-                    while wait_secs > 0.005 && !clock.is_cancelled() {
+                    while wait_secs > 0.005 && !is_stopped(&clock, &video_cancelled) {
                         if clock.is_paused() {
                             std::thread::sleep(Duration::from_millis(25));
                         } else {
@@ -180,7 +203,7 @@ pub async fn run_h264_video_pipeline(
                         wait_secs = display_pts_secs - clock.position_secs();
                     }
                 }
-                if clock.is_cancelled() {
+                if is_stopped(&clock, &video_cancelled) {
                     break;
                 }
 
@@ -191,9 +214,15 @@ pub async fn run_h264_video_pipeline(
                 }
                 emitted_first = true;
 
+                let ui_enabled = render_ui_video.load(Ordering::Relaxed);
+                let has_overlay = overlay_frame_tx.receiver_count() > 0;
+                if !ui_enabled && !has_overlay {
+                    break;
+                }
+
                 yuv420_to_letterboxed_bgra(&decoded, &mut bgra_buf, VIDEO_WIDTH, VIDEO_HEIGHT);
 
-                if render_ui_video
+                if ui_enabled
                     && let Some(img) =
                         RgbaImage::from_raw(VIDEO_WIDTH, VIDEO_HEIGHT, bgra_buf.clone())
                 {
@@ -693,6 +722,7 @@ mod tests {
             "Video init_end={} index_range={:?}",
             v.init_end, v.index_range
         );
+        let never = AtomicBool::new(false);
         let header = fetch_exact_range(
             resolver.http(),
             &v.url,
@@ -700,6 +730,7 @@ mod tests {
             v.init_end.max(v.index_range.1),
             &v.user_agent,
             v.cookie_header.as_deref(),
+            &never,
         )
         .await?;
         eprintln!("Header bytes: {}", header.len());
@@ -742,6 +773,7 @@ mod tests {
                 seg.byte_end,
                 &v.user_agent,
                 v.cookie_header.as_deref(),
+                &never,
             )
             .await?;
             let samples = parse_moof_mdat(&frag, &init)?;

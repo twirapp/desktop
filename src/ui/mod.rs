@@ -107,6 +107,37 @@ pub struct LaunchOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastTone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastKind {
+    General,
+    SyncError,
+    PlaybackError,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ToastItem {
+    pub id: u64,
+    pub tone: ToastTone,
+    pub kind: ToastKind,
+    pub message: String,
+    pub created_at: Instant,
+    pub duration: Duration,
+}
+
+const MAX_VISIBLE_TOASTS: usize = 3;
+const TOAST_INFO_DURATION: Duration = Duration::from_millis(4_500);
+const TOAST_ERROR_DURATION: Duration = Duration::from_secs(10);
+const TOAST_PLAYBACK_ERROR_DURATION: Duration = Duration::from_secs(12);
+const SIDEBAR_RAIL_WIDTH: f32 = 54.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SrSettingsSection {
     General,
     Users,
@@ -298,9 +329,8 @@ pub struct TwirDesktopApp {
     pub(crate) whats_new_entries: Vec<ReleaseNotesEntry>,
     pub(crate) whats_new_loading: bool,
 
-    pub(crate) banner_info: Option<String>,
-    pub(crate) banner_error: Option<String>,
-    banner_error_is_playback: bool,
+    pub(crate) toasts: Vec<ToastItem>,
+    next_toast_id: u64,
     pub(crate) last_synced_video_id: Option<String>,
     pub(crate) last_synced_playing: bool,
     auto_start_attempted: Option<String>,
@@ -753,11 +783,9 @@ impl TwirDesktopApp {
                     if app.audio_snapshot.status == PlaybackStatus::Playing {
                         app.consecutive_playback_failures = 0;
                         app.last_failed_video_id = None;
-                        if app.banner_error_is_playback {
-                            app.banner_error = None;
-                            app.banner_error_is_playback = false;
-                        }
+                        app.clear_toasts_of_kind(ToastKind::PlaybackError);
                     }
+                    app.prune_expired_toasts(Instant::now());
                     app.discord_status = app.discord.status();
                     app.obs_snapshot = app.obs.snapshot();
                     let next_sys_track = app.system_now_playing.current();
@@ -1038,9 +1066,8 @@ impl TwirDesktopApp {
             whats_new_title: String::new(),
             whats_new_entries: Vec::new(),
             whats_new_loading: false,
-            banner_info: None,
-            banner_error: None,
-            banner_error_is_playback: false,
+            toasts: Vec::new(),
+            next_toast_id: 1,
             last_synced_video_id: None,
             last_synced_playing: false,
             auto_start_attempted: None,
@@ -1132,10 +1159,14 @@ impl TwirDesktopApp {
                 self.auth_busy = false;
                 self.auth_error = None;
                 self.signed_in = true;
-                self.banner_error = None;
-                self.banner_info = Some("Signed in to Twir.".to_owned());
+                self.clear_toasts_of_kind(ToastKind::SyncError);
+                self.push_toast(ToastTone::Success, ToastKind::General, "Signed in to Twir.");
                 if let Err(err) = self.store.save_tokens(&tokens) {
-                    self.banner_error = Some(format!("Failed to save tokens: {err}"));
+                    self.push_toast(
+                        ToastTone::Danger,
+                        ToastKind::General,
+                        format!("Failed to save tokens: {err}"),
+                    );
                 }
                 let api = self.api.clone();
                 self.rt.spawn(async move {
@@ -1168,7 +1199,7 @@ impl TwirDesktopApp {
                 self.thumb_ambient_color = None;
                 self.audio.stop();
                 self.discord.set_track(None);
-                self.banner_info = Some("Signed out of Twir.".to_owned());
+                self.push_toast(ToastTone::Info, ToastKind::General, "Signed out of Twir.");
             }
             BgEvent::ProfileLoaded(profile) => {
                 if let Some(prof) = profile {
@@ -1259,10 +1290,9 @@ impl TwirDesktopApp {
                     self.playback_lease = None;
                 }
                 if let Some(err) = error {
-                    self.banner_error = Some(err);
-                    self.banner_error_is_playback = false;
-                } else if !self.banner_error_is_playback {
-                    self.banner_error = None;
+                    self.push_toast(ToastTone::Danger, ToastKind::SyncError, err);
+                } else {
+                    self.clear_toasts_of_kind(ToastKind::SyncError);
                 }
                 self.ensure_current_thumbnail();
                 self.ensure_current_lyrics();
@@ -1287,11 +1317,18 @@ impl TwirDesktopApp {
                 self.sr_settings_saving = false;
                 match res {
                     Ok(()) => {
-                        self.banner_error = None;
-                        self.banner_info = Some("Song Requests settings saved.".to_owned());
+                        self.push_toast(
+                            ToastTone::Success,
+                            ToastKind::General,
+                            "Song Requests settings saved.",
+                        );
                     }
                     Err(err) => {
-                        self.banner_error = Some(format!("Failed to save SR settings: {err}"));
+                        self.push_toast(
+                            ToastTone::Danger,
+                            ToastKind::General,
+                            format!("Failed to save SR settings: {err}"),
+                        );
                     }
                 }
             }
@@ -1313,25 +1350,27 @@ impl TwirDesktopApp {
                         if let Some(view) = self.fallback_playlist.as_mut() {
                             view.settings = settings;
                         }
-                        self.banner_error = None;
-                        self.banner_info = Some("Fallback playlist settings updated.".to_owned());
+                        self.push_toast(
+                            ToastTone::Success,
+                            ToastKind::General,
+                            "Fallback playlist settings updated.",
+                        );
                     }
                     Err(err) => {
-                        self.banner_error = Some(format!(
-                            "Failed to update fallback playlist settings: {err}"
-                        ));
+                        self.push_toast(
+                            ToastTone::Danger,
+                            ToastKind::General,
+                            format!("Failed to update fallback playlist settings: {err}"),
+                        );
                     }
                 }
             }
             BgEvent::FallbackPlaylistMutated { info, error } => {
                 self.fallback_playlist_busy = false;
                 if let Some(err) = error {
-                    self.banner_error = Some(err);
-                } else {
-                    self.banner_error = None;
-                    if let Some(msg) = info {
-                        self.banner_info = Some(msg);
-                    }
+                    self.push_toast(ToastTone::Danger, ToastKind::General, err);
+                } else if let Some(msg) = info {
+                    self.push_toast(ToastTone::Success, ToastKind::General, msg);
                 }
                 self.fetch_fallback_playlist_page(self.fallback_playlist_page, None);
             }
@@ -1342,7 +1381,11 @@ impl TwirDesktopApp {
                         self.fallback_playlist_search_results = items;
                     }
                     Err(err) => {
-                        self.banner_error = Some(format!("YouTube search failed: {err}"));
+                        self.push_toast(
+                            ToastTone::Danger,
+                            ToastKind::General,
+                            format!("YouTube search failed: {err}"),
+                        );
                     }
                 }
             }
@@ -1357,7 +1400,11 @@ impl TwirDesktopApp {
                     api.update_connection(origin, client_id, Some(channel_id))
                         .await;
                 });
-                self.banner_info = Some(format!("Resolved channel {label} -> {channel_id}"));
+                self.push_toast(
+                    ToastTone::Success,
+                    ToastKind::General,
+                    format!("Resolved channel {label} -> {channel_id}"),
+                );
             }
             BgEvent::CookiesProbed(res) => {
                 self.cookies_probing = false;
@@ -1398,17 +1445,20 @@ impl TwirDesktopApp {
                 self.brb_busy = false;
                 match res {
                     Ok(msg) => {
-                        self.banner_error = None;
-                        self.banner_info = Some(msg);
+                        self.push_toast(ToastTone::Success, ToastKind::General, msg);
                     }
                     Err(err) => {
-                        self.banner_error = Some(err);
+                        self.push_toast(ToastTone::Danger, ToastKind::General, err);
                     }
                 }
             }
             BgEvent::ReorderResult(res) => {
                 if let Err(err) = res {
-                    self.banner_error = Some(format!("Reorder failed: {err}"));
+                    self.push_toast(
+                        ToastTone::Danger,
+                        ToastKind::General,
+                        format!("Reorder failed: {err}"),
+                    );
                 }
                 self.trigger_background_sync();
             }
@@ -1437,7 +1487,7 @@ impl TwirDesktopApp {
                 self.handle_track_failed(video_id, kind, reason);
             }
             BgEvent::ActionError(err) => {
-                self.banner_error = Some(err);
+                self.push_toast(ToastTone::Danger, ToastKind::General, err);
             }
         }
     }
@@ -1573,15 +1623,6 @@ impl TwirDesktopApp {
             && self.main_window.is_some()
         {
             self.retired_video_frames.push(old);
-        }
-        if let Some(remote) = &self.remote_playback
-            && remote.is_playing
-            && self.config.local_audio_enabled
-        {
-            self.audio.play(
-                remote.video_id.clone(),
-                self.audio_snapshot.position_secs.max(remote.position),
-            );
         }
         cx.notify();
     }
@@ -1735,25 +1776,22 @@ impl TwirDesktopApp {
                 let _ = api.song_requests_pause().await;
                 let _ = tx.send(BgEvent::RequestImmediateSync);
             });
-            self.banner_info = None;
-            self.banner_error_is_playback = true;
-            self.banner_error = Some(match kind {
+            let msg = match kind {
                 PlaybackFailureKind::YouTubeRateLimited => {
-                    "YouTube rate-limited this session. Playback paused to avoid skipping your queue — wait a bit, switch cookies in Settings -> Native Media Engine, or use OBS / Web output.".to_owned()
+                    "YouTube rate-limited this session. Playback paused to avoid skipping your queue — wait a bit, switch cookies in Settings -> YouTube & Cookies, or use OBS / Web output.".to_owned()
                 }
                 PlaybackFailureKind::YouTubeBotCheck => {
-                    "YouTube blocked playback (bot check: sign-in required). Open Settings -> Native Media Engine -> YouTube Cookies and pick your browser, or switch output to OBS / Web.".to_owned()
+                    "YouTube blocked playback (bot check: sign-in required). Open Settings -> YouTube & Cookies and pick your browser, or switch output to OBS / Web.".to_owned()
                 }
                 PlaybackFailureKind::VideoUnavailable | PlaybackFailureKind::Other => {
                     format!("Playback paused after repeated failures ({reason}). Check Settings or skip manually.")
                 }
-            });
+            };
+            self.push_toast(ToastTone::Danger, ToastKind::PlaybackError, msg);
             return;
         }
 
-        self.banner_info = None;
-        self.banner_error_is_playback = true;
-        self.banner_error = Some(match kind {
+        let msg = match kind {
             PlaybackFailureKind::YouTubeRateLimited => reason,
             PlaybackFailureKind::YouTubeBotCheck => format!(
                 "YouTube bot check blocked \"{track_title}\" — skipping to next track. Pick a browser in Settings -> YouTube Cookies to fix."
@@ -1761,7 +1799,8 @@ impl TwirDesktopApp {
             PlaybackFailureKind::VideoUnavailable | PlaybackFailureKind::Other => {
                 format!("Skipped unplayable track \"{track_title}\": {reason}")
             }
-        });
+        };
+        self.push_toast(ToastTone::Warning, ToastKind::PlaybackError, msg);
 
         let api = self.api.clone();
         let tx = self.bg_tx.clone();
@@ -1953,15 +1992,14 @@ impl TwirDesktopApp {
             if self.active_tab == NavTab::AppSettings {
                 self.overlay_feedback = Some(InlineFeedback::success(msg));
             } else {
-                self.banner_error = None;
-                self.banner_info = Some(msg);
+                self.push_toast(ToastTone::Success, ToastKind::General, msg);
             }
         } else {
             let msg = "OBS overlay server is still starting...".to_owned();
             if self.active_tab == NavTab::AppSettings {
                 self.overlay_feedback = Some(InlineFeedback::danger(msg));
             } else {
-                self.banner_error = Some(msg);
+                self.push_toast(ToastTone::Danger, ToastKind::General, msg);
             }
         }
         cx.notify();
@@ -2731,13 +2769,20 @@ impl TwirDesktopApp {
         self.config.hotkeys.enabled = enabled;
         self.hotkey_validation_errors.clear();
         if let Err(err) = self.store.save_config(&self.config) {
-            self.banner_error = Some(format!("Failed to save config: {err}"));
+            self.push_toast(
+                ToastTone::Danger,
+                ToastKind::General,
+                format!("Failed to save config: {err}"),
+            );
             cx.notify();
             return;
         }
         let status = self.hotkeys.apply_config(&self.config.hotkeys);
-        self.banner_error = None;
-        self.banner_info = Some(format!("Global hotkeys: {}", status.label()));
+        self.push_toast(
+            ToastTone::Info,
+            ToastKind::General,
+            format!("Global hotkeys: {}", status.label()),
+        );
         cx.notify();
     }
 
@@ -2770,13 +2815,20 @@ impl TwirDesktopApp {
         self.hotkey_validation_errors.clear();
         self.config.hotkeys = defaults;
         if let Err(err) = self.store.save_config(&self.config) {
-            self.banner_error = Some(format!("Failed to save config: {err}"));
+            self.push_toast(
+                ToastTone::Danger,
+                ToastKind::General,
+                format!("Failed to save config: {err}"),
+            );
             cx.notify();
             return;
         }
         let status = self.hotkeys.apply_config(&self.config.hotkeys);
-        self.banner_error = None;
-        self.banner_info = Some(format!("Reset hotkeys to defaults ({}).", status.label()));
+        self.push_toast(
+            ToastTone::Success,
+            ToastKind::General,
+            format!("Reset hotkeys to defaults ({}).", status.label()),
+        );
         cx.notify();
     }
 
@@ -2922,15 +2974,14 @@ impl TwirDesktopApp {
             if self.active_tab == NavTab::AppSettings {
                 self.overlay_feedback = Some(InlineFeedback::success(msg));
             } else {
-                self.banner_error = None;
-                self.banner_info = Some(msg);
+                self.push_toast(ToastTone::Success, ToastKind::General, msg);
             }
         } else {
             let msg = "OBS overlay server is still starting...".to_owned();
             if self.active_tab == NavTab::AppSettings {
                 self.overlay_feedback = Some(InlineFeedback::danger(msg));
             } else {
-                self.banner_error = Some(msg);
+                self.push_toast(ToastTone::Danger, ToastKind::General, msg);
             }
         }
         cx.notify();
@@ -3027,7 +3078,11 @@ impl TwirDesktopApp {
     pub(crate) fn resolve_twitch_channel(&mut self, cx: &mut Context<Self>) {
         let platform_id = self.platform_id_input.read(cx).value().trim().to_owned();
         if platform_id.is_empty() {
-            self.banner_error = Some("Enter a Twitch numeric user ID first.".to_owned());
+            self.push_toast(
+                ToastTone::Warning,
+                ToastKind::General,
+                "Enter a Twitch numeric user ID first.",
+            );
             cx.notify();
             return;
         }
@@ -3473,7 +3528,6 @@ impl TwirDesktopApp {
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.settings_modal_open = false;
                             this.active_tab = NavTab::SongRequests;
-                            this.clear_transient_banner();
                             if this.signed_in && this.sr_settings.is_none() {
                                 this.fetch_sr_settings();
                             }
@@ -3489,7 +3543,6 @@ impl TwirDesktopApp {
                         Box::new(cx.listener(|this, _, _, cx| {
                             this.settings_modal_open = false;
                             this.active_tab = NavTab::StreamControls;
-                            this.clear_transient_banner();
                             cx.notify();
                         })),
                     ))
@@ -3611,63 +3664,152 @@ impl TwirDesktopApp {
             .children(tabs_bar)
     }
 
-    pub(crate) fn dismiss_banner(&mut self, cx: &mut Context<Self>) {
-        self.banner_error = None;
-        self.banner_info = None;
-        self.banner_error_is_playback = false;
-        cx.notify();
-    }
+    pub(crate) fn push_toast(
+        &mut self,
+        tone: ToastTone,
+        kind: ToastKind,
+        message: impl Into<String>,
+    ) {
+        let message = message.into();
+        let now = Instant::now();
+        let duration = match (kind, tone) {
+            (ToastKind::PlaybackError, _) => TOAST_PLAYBACK_ERROR_DURATION,
+            (_, ToastTone::Danger) => TOAST_ERROR_DURATION,
+            (_, ToastTone::Warning) => Duration::from_secs(7),
+            (_, ToastTone::Info | ToastTone::Success) => TOAST_INFO_DURATION,
+        };
 
-    pub(crate) fn clear_transient_banner(&mut self) {
-        self.banner_info = None;
-        if !self.banner_error_is_playback {
-            self.banner_error = None;
+        // Replace prior toast of a singleton category (`SyncError` / `PlaybackError`) or refresh
+        // an identical active toast instead of stacking duplicates.
+        if kind != ToastKind::General {
+            if let Some(existing) = self.toasts.iter_mut().find(|t| t.kind == kind) {
+                existing.tone = tone;
+                existing.message = message;
+                existing.created_at = now;
+                existing.duration = duration;
+                return;
+            }
+        } else if let Some(existing) = self
+            .toasts
+            .iter_mut()
+            .find(|t| t.kind == ToastKind::General && t.message == message)
+        {
+            existing.tone = tone;
+            existing.created_at = now;
+            existing.duration = duration;
+            return;
+        }
+
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1).max(1);
+        self.toasts.push(ToastItem {
+            id,
+            tone,
+            kind,
+            message,
+            created_at: now,
+            duration,
+        });
+        while self.toasts.len() > MAX_VISIBLE_TOASTS {
+            if let Some(idx) = self.toasts.iter().position(|t| t.tone != ToastTone::Danger) {
+                self.toasts.remove(idx);
+            } else {
+                self.toasts.remove(0);
+            }
         }
     }
 
-    fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (text, bg, fg, id) = if let Some(err) = &self.banner_error {
-            (
-                err.clone(),
-                theme::status_danger_bg(),
-                theme::status_danger_text(),
-                "dismiss-banner-error",
-            )
-        } else if let Some(info) = &self.banner_info {
-            (
-                info.clone(),
-                theme::primary_soft_bg(),
-                theme::primary_soft_text(),
-                "dismiss-banner-info",
-            )
-        } else {
-            return None;
-        };
+    pub(crate) fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.toasts.retain(|t| t.id != id);
+        cx.notify();
+    }
 
-        Some(
-            div()
+    pub(crate) fn clear_toasts_of_kind(&mut self, kind: ToastKind) {
+        self.toasts.retain(|t| t.kind != kind);
+    }
+
+    pub(crate) fn prune_expired_toasts(&mut self, now: Instant) {
+        self.toasts
+            .retain(|t| now.saturating_duration_since(t.created_at) < t.duration);
+    }
+
+    fn render_toast_stack(
+        &self,
+        viewport_width: f32,
+        has_dock: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.toasts.is_empty() {
+            return None;
+        }
+
+        let bottom_px = if has_dock { 84.0 } else { 16.0 };
+        let stack_width = (viewport_width - 32.0).clamp(240.0, 380.0);
+
+        let mut stack = div()
+            .absolute()
+            .right_4()
+            .bottom(px(bottom_px))
+            .w(px(stack_width))
+            .flex()
+            .flex_col()
+            .gap_2();
+
+        for toast in &self.toasts {
+            let (icon_name, accent, border, surface_bg) = match toast.tone {
+                ToastTone::Success => (
+                    "circle-check",
+                    theme::status_success_text(),
+                    theme::status_success_text().opacity(0.32),
+                    rgb(0x161c18),
+                ),
+                ToastTone::Info => (
+                    "info",
+                    theme::primary_soft_text(),
+                    theme::primary().opacity(0.35),
+                    rgb(0x161922),
+                ),
+                ToastTone::Warning => (
+                    "triangle-alert",
+                    theme::status_warning_text(),
+                    theme::status_warning_text().opacity(0.35),
+                    rgb(0x1f1b14),
+                ),
+                ToastTone::Danger => (
+                    "circle-alert",
+                    theme::status_danger_text(),
+                    theme::status_danger_text().opacity(0.38),
+                    rgb(0x211517),
+                ),
+            };
+            let toast_id = toast.id;
+            let card = div()
+                .id(("toast-card", toast_id as usize))
                 .w_full()
-                .px_3p5()
-                .py_2()
+                .px_3()
+                .py_2p5()
                 .rounded(theme::RADIUS_MD)
-                .bg(bg)
+                .bg(surface_bg)
+                .border_1()
+                .border_color(border)
+                .shadow_lg()
                 .flex()
                 .items_start()
-                .justify_between()
-                .gap_2()
+                .gap_2p5()
+                .child(div().pt(px(1.)).child(lucide(icon_name, 14., accent)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .py_0p5()
                         .text_xs()
-                        .text_color(fg)
-                        .child(text),
+                        .line_height(px(17.))
+                        .text_color(theme::ink_primary())
+                        .child(toast.message.clone()),
                 )
                 .child(
                     div()
-                        .id(id)
-                        .size(px(22.))
+                        .id(("dismiss-toast", toast_id as usize))
+                        .size(px(20.))
                         .rounded(theme::RADIUS_SM)
                         .flex()
                         .items_center()
@@ -3675,12 +3817,15 @@ impl TwirDesktopApp {
                         .flex_shrink_0()
                         .cursor_pointer()
                         .hover(|s| s.bg(Hsla::from(rgb(0xffffff)).opacity(0.08)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dismiss_banner(cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismiss_toast(toast_id, cx);
                         }))
-                        .child(lucide("x", 13., fg)),
-                ),
-        )
+                        .child(lucide("x", 12., theme::ink_muted())),
+                );
+            stack = stack.child(card);
+        }
+
+        Some(stack)
     }
 }
 
@@ -3781,9 +3926,9 @@ impl Render for TwirDesktopApp {
                         .flex_col()
                         .p_6()
                         .gap_4()
-                        .children(self.render_banner(cx))
                         .child(self.render_auth_view(cx)),
                 )
+                .children(self.render_toast_stack(viewport_width, false, cx))
                 .children(
                     self.settings_modal_open
                         .then(|| self.render_settings_modal(viewport_width, cx)),
@@ -3792,6 +3937,7 @@ impl Render for TwirDesktopApp {
 
         if self.signed_in && self.lyrics_cinema_open {
             return div()
+                .relative()
                 .size_full()
                 .font_family(theme::ui_font())
                 .flex()
@@ -3800,7 +3946,8 @@ impl Render for TwirDesktopApp {
                 .text_color(theme::ink_primary())
                 .overflow_hidden()
                 .child(self.render_cinema_lyrics_view(viewport_width, cx))
-                .child(self.render_player_dock(viewport_width, cx));
+                .child(self.render_player_dock(viewport_width, cx))
+                .children(self.render_toast_stack(viewport_width, true, cx));
         }
 
         let page: AnyElement = match self.active_tab {
@@ -3812,13 +3959,13 @@ impl Render for TwirDesktopApp {
             NavTab::DiscordRpc => self.render_discord_view(cx).into_any_element(),
             NavTab::AppSettings => self.render_app_settings_view(cx).into_any_element(),
         };
+        let content_width = (viewport_width - SIDEBAR_RAIL_WIDTH).max(320.0);
 
         div()
             .relative()
             .size_full()
             .font_family(theme::ui_font())
             .flex()
-            .flex_col()
             .bg(theme::bg_canvas())
             .text_color(theme::ink_primary())
             .overflow_hidden()
@@ -3840,29 +3987,31 @@ impl Render for TwirDesktopApp {
                     }
                 }
             }))
+            .child(self.render_sidebar(viewport_width, cx))
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
-                    .w_full()
+                    .min_w_0()
+                    .h_full()
                     .flex()
+                    .flex_col()
                     .overflow_hidden()
-                    .child(self.render_sidebar(viewport_width, cx))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .h_full()
+                            .min_h_0()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
                             .child(page),
+                    )
+                    .children(
+                        self.signed_in
+                            .then(|| self.render_player_dock(content_width, cx)),
                     ),
             )
-            .children(
-                self.signed_in
-                    .then(|| self.render_player_dock(viewport_width, cx)),
-            )
+            .children(self.render_toast_stack(viewport_width, self.signed_in, cx))
             .children(
                 self.settings_modal_open
                     .then(|| self.render_settings_modal(viewport_width, cx)),
@@ -4365,7 +4514,11 @@ impl TwirDesktopApp {
                 self.quick_actions_popup_window = Some(handle);
             }
             Err(err) => {
-                self.banner_error = Some(format!("Could not open Quick Actions popup: {err}"));
+                self.push_toast(
+                    ToastTone::Danger,
+                    ToastKind::General,
+                    format!("Could not open Quick Actions popup: {err}"),
+                );
             }
         }
         cx.notify();
@@ -4909,7 +5062,11 @@ impl TwirDesktopApp {
                 self.mini_player_window = Some(handle);
             }
             Err(err) => {
-                self.banner_error = Some(format!("Could not open Mini-Player: {err}"));
+                self.push_toast(
+                    ToastTone::Danger,
+                    ToastKind::General,
+                    format!("Could not open Mini-Player: {err}"),
+                );
             }
         }
         cx.notify();
@@ -5061,11 +5218,11 @@ impl TwirDesktopApp {
             url: self.config.obs_ws_url.clone(),
             password: self.config.obs_ws_password.clone(),
         });
-        self.banner_error = None;
-        self.banner_info = Some(format!(
-            "Connecting to OBS WebSocket at {}…",
-            self.config.obs_ws_url
-        ));
+        self.push_toast(
+            ToastTone::Info,
+            ToastKind::General,
+            format!("Connecting to OBS WebSocket at {}…", self.config.obs_ws_url),
+        );
         cx.notify();
     }
 
@@ -5246,7 +5403,11 @@ impl TwirDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let Some(mut settings) = self.sr_settings.clone() else {
-            self.banner_error = Some("Song Requests settings are still loading.".to_owned());
+            self.push_toast(
+                ToastTone::Warning,
+                ToastKind::General,
+                "Song Requests settings are still loading.",
+            );
             self.fetch_sr_settings();
             cx.notify();
             return;
@@ -5269,17 +5430,27 @@ impl TwirDesktopApp {
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::SrSettingsSaved(res));
         });
-        self.banner_error = None;
-        self.banner_info = Some(format!("Banned \"{title}\" in Song Requests deny list."));
+        self.push_toast(
+            ToastTone::Success,
+            ToastKind::General,
+            format!("Banned \"{title}\" in Song Requests deny list."),
+        );
         cx.notify();
     }
 
     pub(crate) fn clear_track_history(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = self.history.clear() {
-            self.banner_error = Some(format!("Failed to clear history: {err}"));
+            self.push_toast(
+                ToastTone::Danger,
+                ToastKind::General,
+                format!("Failed to clear history: {err}"),
+            );
         } else {
-            self.banner_error = None;
-            self.banner_info = Some("Cleared local track history.".to_owned());
+            self.push_toast(
+                ToastTone::Success,
+                ToastKind::General,
+                "Cleared local track history.",
+            );
         }
         cx.notify();
     }

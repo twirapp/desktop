@@ -166,7 +166,7 @@ impl InnerTubeResolver {
                     tracing::debug!(
                         video_id = %video_id,
                         profile = %jar.source_label,
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "WEB_REMIX resolve failed"
                     );
                     last_err = Some(err);

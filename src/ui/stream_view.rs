@@ -521,7 +521,6 @@ impl TwirDesktopApp {
                     .pt_5()
                     .pb_6()
                     .overflow_y_scroll()
-                    .children(self.render_banner(cx))
                     .child(quick_controls_card)
                     .child(obs_card),
             )

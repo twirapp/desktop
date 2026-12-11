@@ -127,7 +127,6 @@ impl TwirDesktopApp {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.sr_sub_tab = tab;
-                    this.clear_transient_banner();
                     match tab {
                         SongRequestsSubTab::Settings => this.fetch_sr_settings(),
                         SongRequestsSubTab::Playlist => this.fetch_fallback_playlist(cx),
@@ -274,10 +273,6 @@ impl TwirDesktopApp {
             .bg(theme::bg_canvas())
             .overflow_hidden()
             .child(tabs_bar)
-            .children(
-                self.render_banner(cx)
-                    .map(|b| div().px_4().pt_3().flex_shrink_0().child(b)),
-            )
             .child(body)
     }
 

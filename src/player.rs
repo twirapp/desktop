@@ -132,7 +132,7 @@ impl From<anyhow::Error> for PipelineError {
     }
 }
 
-/// Returns `true` when error text indicates a YouTube session/IP rate-limit.
+/// Returns `true` when error text indicates a YouTube session/IP rate-limit or VPN IP block.
 pub(crate) fn is_rate_limit_error(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("rate-limited")
@@ -140,6 +140,9 @@ pub(crate) fn is_rate_limit_error(text: &str) -> bool {
         || lower.contains("too many requests")
         || lower.contains("http error 429")
         || lower.contains("429 too many")
+        || lower.contains("automated queries")
+        || lower.contains("we're sorry")
+        || (lower.contains("403 forbidden") && lower.contains("youtubei/v1/player"))
 }
 
 /// Returns `true` when a prefetch error affects all YouTube requests (rate-limit or bot check)
@@ -214,6 +217,7 @@ pub(crate) struct PlaybackClock {
     played_frames: AtomicU64,
     sample_rate: AtomicU64,
     started: AtomicBool,
+    finished_cleanly: AtomicBool,
     pub(crate) paused: AtomicBool,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
@@ -225,6 +229,7 @@ impl PlaybackClock {
             played_frames: AtomicU64::new(0),
             sample_rate: AtomicU64::new(48_000),
             started: AtomicBool::new(false),
+            finished_cleanly: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -248,12 +253,20 @@ impl PlaybackClock {
         self.started.load(Ordering::Relaxed)
     }
 
+    fn mark_finished_cleanly(&self) {
+        self.finished_cleanly.store(true, Ordering::Release);
+    }
+
+    fn is_finished_cleanly(&self) -> bool {
+        self.finished_cleanly.load(Ordering::Acquire)
+    }
+
     pub(crate) fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Acquire)
     }
 }
 
@@ -379,7 +392,9 @@ enum AudioThreadCmd {
     },
     Pause,
     Resume,
-    Stop,
+    Stop {
+        clear_snapshot: bool,
+    },
     SetVolume(f32),
     SetOutputDevice(Option<String>),
 }
@@ -567,6 +582,71 @@ impl PrefetchBackoff {
 }
 
 type PrefetchCache = Arc<Mutex<HashMap<String, (ResolvedTrack, Instant)>>>;
+type VideoTaskSlot = Arc<Mutex<Option<(Arc<AtomicBool>, tokio::task::JoinHandle<()>)>>>;
+type ActiveResolvedSlot = Arc<Mutex<Option<(String, ResolvedTrack)>>>;
+
+fn stop_video_slot(
+    slot: &VideoTaskSlot,
+    frame_tx: &watch::Sender<Option<Arc<RenderImage>>>,
+    jpeg_tx: &watch::Sender<Option<Arc<Vec<u8>>>>,
+    clear_overlay_jpeg: bool,
+) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some((v_cancel, handle)) = guard.take()
+    {
+        v_cancel.store(true, Ordering::Release);
+        handle.abort();
+    }
+    let _ = frame_tx.send(None);
+    if clear_overlay_jpeg {
+        let _ = jpeg_tx.send(None);
+    }
+}
+
+fn is_video_slot_running(slot: &VideoTaskSlot) -> bool {
+    slot.lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|(_, h)| !h.is_finished()))
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_video_into_slot(
+    slot: &VideoTaskSlot,
+    http: reqwest::Client,
+    video_id: String,
+    vid_stream: crate::innertube::ResolvedVideo,
+    start_position_secs: f64,
+    clock: Arc<PlaybackClock>,
+    render_ui_video: Arc<AtomicBool>,
+    video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
+    overlay_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    latest_jpeg_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
+) {
+    stop_video_slot(slot, &video_frame_tx, &latest_jpeg_tx, false);
+    let v_cancel = Arc::new(AtomicBool::new(false));
+    let v_cancel_task = Arc::clone(&v_cancel);
+    let handle = tokio::spawn(async move {
+        if let Err(err) = video::run_h264_video_pipeline(
+            http,
+            vid_stream,
+            start_position_secs,
+            clock,
+            v_cancel_task,
+            render_ui_video,
+            video_frame_tx,
+            overlay_frame_tx,
+            latest_jpeg_tx,
+        )
+        .await
+        {
+            tracing::debug!(video_id = %video_id, error = %err, "OpenH264 video pipeline stopped");
+        }
+    });
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((v_cancel, handle));
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
@@ -588,23 +668,25 @@ async fn run_control_loop(
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_clock: Option<Arc<PlaybackClock>> = None;
     let mut active_video_id: Option<String> = None;
-    let mut active_resolved: Option<(String, ResolvedTrack)> = None;
+    let active_resolved: ActiveResolvedSlot = Arc::new(Mutex::new(None));
+    let video_slot: VideoTaskSlot = Arc::new(Mutex::new(None));
+    let render_ui_video_flag = Arc::new(AtomicBool::new(video_enabled));
     let mut prefetch_in_flight: Option<(String, tokio::task::JoinHandle<()>)> = None;
     let prefetch_backoff = Arc::new(Mutex::new(PrefetchBackoff::default()));
     let prefetched_tracks: PrefetchCache = Arc::new(Mutex::new(HashMap::new()));
 
     let cancel_active = |task: &mut Option<tokio::task::JoinHandle<()>>,
                          clock: &mut Option<Arc<PlaybackClock>>,
+                         vslot: &VideoTaskSlot,
                          frame_tx: &watch::Sender<Option<Arc<RenderImage>>>,
                          jpeg_tx: &watch::Sender<Option<Arc<Vec<u8>>>>| {
         if let Some(c) = clock.take() {
-            c.cancelled.store(true, Ordering::Relaxed);
+            c.cancelled.store(true, Ordering::Release);
         }
         if let Some(handle) = task.take() {
             handle.abort();
         }
-        let _ = frame_tx.send(None);
-        let _ = jpeg_tx.send(None);
+        stop_video_slot(vslot, frame_tx, jpeg_tx, true);
     };
 
     while let Some(cmd) = ctrl_rx.recv().await {
@@ -672,10 +754,13 @@ async fn run_control_loop(
                 cancel_active(
                     &mut active_task,
                     &mut active_clock,
+                    &video_slot,
                     &video_frame_tx,
                     &latest_jpeg_tx,
                 );
-                let _ = audio_tx.send(AudioThreadCmd::Stop);
+                let _ = audio_tx.send(AudioThreadCmd::Stop {
+                    clear_snapshot: false,
+                });
 
                 snapshot_tx.send_modify(|snap| {
                     snap.video_id = Some(video_id.clone());
@@ -686,7 +771,9 @@ async fn run_control_loop(
                 let clock = Arc::new(PlaybackClock::new(start_position_secs));
                 active_clock = Some(Arc::clone(&clock));
                 active_video_id = Some(video_id.clone());
-                active_resolved = None;
+                if let Ok(mut guard) = active_resolved.lock() {
+                    *guard = None;
+                }
 
                 let pre_resolved = prefetched_tracks
                     .lock()
@@ -704,9 +791,11 @@ async fn run_control_loop(
                 let ev_tx_c = event_tx.clone();
                 let backoff_c = Arc::clone(&prefetch_backoff);
                 let cache_c = Arc::clone(&prefetched_tracks);
+                let active_resolved_c = Arc::clone(&active_resolved);
+                let video_slot_c = Arc::clone(&video_slot);
+                let render_ui_video_c = Arc::clone(&render_ui_video_flag);
                 let cookies_c = cookies_browser.clone();
                 let cfile_c = cookies_file.clone();
-                let render_ui_video = video_enabled;
                 let need_video = video_enabled || overlay_frame_tx.receiver_count() > 0;
                 let normalize_now = normalize;
 
@@ -728,9 +817,14 @@ async fn run_control_loop(
 
                     let track = match resolved {
                         Ok(track) => {
-                            // Keep resolved URL cached briefly for instant seek.
+                            // Keep resolved URL cached briefly for instant seek and video toggle.
                             if let Ok(mut map) = cache_c.lock() {
                                 map.insert(video_id.clone(), (track.clone(), Instant::now()));
+                            }
+                            if !clock.is_cancelled()
+                                && let Ok(mut guard) = active_resolved_c.lock()
+                            {
+                                *guard = Some((video_id.clone(), track.clone()));
                             }
                             snap_tx_c.send_modify(|snap| {
                                 snap.engine_source = Some(track.source.to_owned());
@@ -738,6 +832,7 @@ async fn run_control_loop(
                             track
                         }
                         Err(err) => {
+                            clock.cancelled.store(true, Ordering::Release);
                             let p_err = PipelineError::from(err);
                             record_pipeline_failure(
                                 &backoff_c, &snap_tx_c, &ev_tx_c, video_id, p_err,
@@ -753,8 +848,9 @@ async fn run_control_loop(
                         start_position_secs,
                         vol_f32,
                         normalize_now,
-                        render_ui_video,
+                        render_ui_video_c,
                         clock,
+                        video_slot_c,
                         audio_tx_c,
                         frame_tx_c,
                         overlay_tx_c,
@@ -782,12 +878,17 @@ async fn run_control_loop(
                 cancel_active(
                     &mut active_task,
                     &mut active_clock,
+                    &video_slot,
                     &video_frame_tx,
                     &latest_jpeg_tx,
                 );
                 active_video_id = None;
-                active_resolved = None;
-                let _ = audio_tx.send(AudioThreadCmd::Stop);
+                if let Ok(mut guard) = active_resolved.lock() {
+                    *guard = None;
+                }
+                let _ = audio_tx.send(AudioThreadCmd::Stop {
+                    clear_snapshot: true,
+                });
             }
             ControlCmd::SetVolume(vol) => {
                 volume = vol.min(100);
@@ -798,19 +899,27 @@ async fn run_control_loop(
             }
             ControlCmd::Seek(secs) => {
                 if let Some(vid) = active_video_id.clone() {
-                    let _ = audio_tx.send(AudioThreadCmd::Stop);
+                    let _ = audio_tx.send(AudioThreadCmd::Stop {
+                        clear_snapshot: false,
+                    });
                     cancel_active(
                         &mut active_task,
                         &mut active_clock,
+                        &video_slot,
                         &video_frame_tx,
                         &latest_jpeg_tx,
                     );
                     let clock = Arc::new(PlaybackClock::new(secs));
                     active_clock = Some(Arc::clone(&clock));
                     let cached_track = active_resolved
-                        .as_ref()
-                        .filter(|(id, _)| id == &vid)
-                        .map(|(_, t)| t.clone())
+                        .lock()
+                        .ok()
+                        .and_then(|guard| {
+                            guard
+                                .as_ref()
+                                .filter(|(id, _)| id == &vid)
+                                .map(|(_, t)| t.clone())
+                        })
                         .or_else(|| {
                             prefetched_tracks
                                 .lock()
@@ -830,9 +939,11 @@ async fn run_control_loop(
                     let latest_jpeg_c = latest_jpeg_tx.clone();
                     let ev_tx_c = event_tx.clone();
                     let backoff_c = Arc::clone(&prefetch_backoff);
+                    let active_resolved_c = Arc::clone(&active_resolved);
+                    let video_slot_c = Arc::clone(&video_slot);
+                    let render_ui_video_c = Arc::clone(&render_ui_video_flag);
                     let cookies_c = cookies_browser.clone();
                     let cfile_c = cookies_file.clone();
-                    let render_ui_video = video_enabled;
                     let need_video = video_enabled || overlay_frame_tx.receiver_count() > 0;
                     let normalize_now = normalize;
 
@@ -849,8 +960,16 @@ async fn run_control_loop(
                                 .resolve(&vid, need_video, MAX_VIDEO_HEIGHT, &cookies_c, &cfile_c)
                                 .await
                             {
-                                Ok(t) => t,
+                                Ok(t) => {
+                                    if !clock.is_cancelled()
+                                        && let Ok(mut guard) = active_resolved_c.lock()
+                                    {
+                                        *guard = Some((vid.clone(), t.clone()));
+                                    }
+                                    t
+                                }
                                 Err(err) => {
+                                    clock.cancelled.store(true, Ordering::Release);
                                     record_pipeline_failure(
                                         &backoff_c,
                                         &snap_tx_c,
@@ -870,8 +989,9 @@ async fn run_control_loop(
                             secs,
                             vol_f32,
                             normalize_now,
-                            render_ui_video,
+                            render_ui_video_c,
                             clock,
+                            video_slot_c,
                             audio_tx_c,
                             frame_tx_c,
                             overlay_tx_c,
@@ -886,8 +1006,104 @@ async fn run_control_loop(
             }
             ControlCmd::SetVideoEnabled(enabled) => {
                 video_enabled = enabled;
+                render_ui_video_flag.store(enabled, Ordering::Relaxed);
                 if !enabled {
                     let _ = video_frame_tx.send(None);
+                    // Only abort the OpenH264 decoder when no OBS overlay needs frames; audio
+                    // stays completely untouched with zero rewind or pause.
+                    if overlay_frame_tx.receiver_count() == 0 {
+                        stop_video_slot(&video_slot, &video_frame_tx, &latest_jpeg_tx, false);
+                    }
+                } else if let (Some(vid), Some(clock)) = (&active_video_id, &active_clock)
+                    && !clock.is_cancelled()
+                    && !is_video_slot_running(&video_slot)
+                {
+                    let vid = vid.clone();
+                    let clock = Arc::clone(clock);
+                    let cached_video = active_resolved.lock().ok().and_then(|guard| {
+                        guard
+                            .as_ref()
+                            .filter(|(id, _)| id == &vid)
+                            .and_then(|(_, t)| t.video.clone())
+                    });
+
+                    if let Some(vid_stream) = cached_video {
+                        spawn_video_into_slot(
+                            &video_slot,
+                            resolver.http().clone(),
+                            vid,
+                            vid_stream,
+                            clock.position_secs(),
+                            clock,
+                            Arc::clone(&render_ui_video_flag),
+                            video_frame_tx.clone(),
+                            overlay_frame_tx.clone(),
+                            latest_jpeg_tx.clone(),
+                        );
+                    } else {
+                        // Track started while video was disabled: resolve the H.264 stream lazily
+                        // in the background and attach it to the live audio clock without touching
+                        // the audio pipeline.
+                        let resolver_c = Arc::clone(&resolver);
+                        let active_resolved_c = Arc::clone(&active_resolved);
+                        let video_slot_c = Arc::clone(&video_slot);
+                        let render_ui_video_c = Arc::clone(&render_ui_video_flag);
+                        let frame_tx_c = video_frame_tx.clone();
+                        let overlay_tx_c = overlay_frame_tx.clone();
+                        let latest_jpeg_c = latest_jpeg_tx.clone();
+                        let cookies_c = cookies_browser.clone();
+                        let cfile_c = cookies_file.clone();
+                        let v_cancel = Arc::new(AtomicBool::new(false));
+                        let v_cancel_task = Arc::clone(&v_cancel);
+                        let handle = tokio::spawn(async move {
+                            match resolver_c
+                                .resolve(&vid, true, MAX_VIDEO_HEIGHT, &cookies_c, &cfile_c)
+                                .await
+                            {
+                                Ok(resolved) => {
+                                    if clock.is_cancelled() || v_cancel_task.load(Ordering::Relaxed)
+                                    {
+                                        return;
+                                    }
+                                    if let Ok(mut guard) = active_resolved_c.lock() {
+                                        *guard = Some((vid.clone(), resolved.clone()));
+                                    }
+                                    if let Some(vid_stream) = resolved.video {
+                                        let pos = clock.position_secs();
+                                        if let Err(err) = video::run_h264_video_pipeline(
+                                            resolver_c.http().clone(),
+                                            vid_stream,
+                                            pos,
+                                            clock,
+                                            v_cancel_task,
+                                            render_ui_video_c,
+                                            frame_tx_c,
+                                            overlay_tx_c,
+                                            latest_jpeg_c,
+                                        )
+                                        .await
+                                        {
+                                            tracing::debug!(
+                                                video_id = %vid,
+                                                error = %err,
+                                                "lazy OpenH264 video pipeline stopped"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        video_id = %vid,
+                                        error = %err,
+                                        "could not resolve video stream on toggle"
+                                    );
+                                }
+                            }
+                        });
+                        if let Ok(mut guard) = video_slot_c.lock() {
+                            *guard = Some((v_cancel, handle));
+                        }
+                    }
                 }
             }
             ControlCmd::SetNormalize(enabled) => {
@@ -942,37 +1158,33 @@ async fn run_in_process_media_pipeline(
     start_position_secs: f64,
     volume: f32,
     normalize: bool,
-    render_ui_video: bool,
+    render_ui_video: Arc<AtomicBool>,
     clock: Arc<PlaybackClock>,
+    video_slot: VideoTaskSlot,
     audio_tx: std_mpsc::Sender<AudioThreadCmd>,
     video_frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
     overlay_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
     latest_jpeg_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
 ) -> std::result::Result<(), PipelineError> {
-    let want_video = render_ui_video || overlay_frame_tx.receiver_count() > 0;
-    let video_handle = if want_video && let Some(vid_stream) = track.video {
-        let http_v = http.clone();
-        let clock_v = Arc::clone(&clock);
-        let vid_id = video_id.to_owned();
-        Some(tokio::spawn(async move {
-            if let Err(err) = video::run_h264_video_pipeline(
-                http_v,
-                vid_stream,
-                start_position_secs,
-                clock_v,
-                render_ui_video,
-                video_frame_tx,
-                overlay_frame_tx,
-                latest_jpeg_tx,
-            )
-            .await
-            {
-                tracing::debug!(video_id = %vid_id, error = %err, "OpenH264 video pipeline stopped");
-            }
-        }))
-    } else {
-        None
-    };
+    let want_video =
+        render_ui_video.load(Ordering::Relaxed) || overlay_frame_tx.receiver_count() > 0;
+    if want_video
+        && !clock.is_cancelled()
+        && let Some(vid_stream) = track.video
+    {
+        spawn_video_into_slot(
+            &video_slot,
+            http.clone(),
+            video_id.to_owned(),
+            vid_stream,
+            start_position_secs,
+            Arc::clone(&clock),
+            render_ui_video,
+            video_frame_tx.clone(),
+            overlay_frame_tx,
+            latest_jpeg_tx.clone(),
+        );
+    }
 
     let rt = tokio::runtime::Handle::current();
     let vid_owned = video_id.to_owned();
@@ -1001,14 +1213,9 @@ async fn run_in_process_media_pipeline(
     .context("audio decoder thread panicked")
     .and_then(|inner| inner);
 
-    if let Some(handle) = video_handle {
-        if audio_res.is_err() || clock.is_cancelled() {
-            handle.abort();
-        } else {
-            // Audio finished buffering the final ~2.7s into rodio; let video keep playing until
-            // the track ends or gets cancelled by skip/stop.
-            let _ = handle.await;
-        }
+    if audio_res.is_err() || clock.is_cancelled() {
+        clock.cancelled.store(true, Ordering::Release);
+        stop_video_slot(&video_slot, &video_frame_tx, &latest_jpeg_tx, true);
     }
 
     audio_res.map_err(PipelineError::from)
@@ -1094,7 +1301,7 @@ fn decode_audio_stream_to_pcm(
         volume,
     });
 
-    if codec_params.codec == CODEC_TYPE_OPUS {
+    let decode_res = if codec_params.codec == CODEC_TYPE_OPUS {
         decode_opus_packets(
             format.as_mut(),
             track_id,
@@ -1113,6 +1320,21 @@ fn decode_audio_stream_to_pcm(
             &clock,
             &pcm_tx,
         )
+    };
+
+    match decode_res {
+        Ok(()) => {
+            if !clock.is_cancelled() {
+                clock.mark_finished_cleanly();
+            }
+            Ok(())
+        }
+        Err(err) => {
+            // Mark cancelled BEFORE dropping `pcm_tx` so `run_audio_thread` never mistakes a
+            // mid-stream I/O or decode failure for a natural track end (`TrackFinished`).
+            clock.cancelled.store(true, Ordering::Release);
+            Err(err)
+        }
     }
 }
 
@@ -1349,16 +1571,18 @@ fn run_audio_thread(
                     }
                 });
             }
-            Ok(AudioThreadCmd::Stop) => {
+            Ok(AudioThreadCmd::Stop { clear_snapshot }) => {
                 close_audio(&mut player, &mut output_sink, &mut active_clock);
                 active_video_id = None;
                 paused = false;
                 let _ = video_frame_tx.send(None);
-                snapshot_tx.send_modify(|snap| {
-                    snap.video_id = None;
-                    snap.status = PlaybackStatus::Idle;
-                    snap.position_secs = 0.0;
-                });
+                if clear_snapshot {
+                    snapshot_tx.send_modify(|snap| {
+                        snap.video_id = None;
+                        snap.status = PlaybackStatus::Idle;
+                        snap.position_secs = 0.0;
+                    });
+                }
             }
             Ok(AudioThreadCmd::SetVolume(vol)) => {
                 last_volume = vol;
@@ -1385,16 +1609,22 @@ fn run_audio_thread(
                         let finished_id = vid.clone();
                         let started = clock.is_started();
                         let cancelled = clock.is_cancelled();
+                        let finished_cleanly = clock.is_finished_cleanly();
                         close_audio(&mut player, &mut output_sink, &mut active_clock);
                         active_video_id = None;
                         let _ = video_frame_tx.send(None);
                         snapshot_tx.send_modify(|snap| {
                             snap.status = PlaybackStatus::Idle;
                         });
-                        if started && !cancelled {
+                        if started && !cancelled && finished_cleanly {
                             let _ = event_tx.send(PlayerEvent::TrackFinished {
                                 video_id: finished_id,
                             });
+                        } else if started && !cancelled {
+                            tracing::warn!(
+                                video_id = %finished_id,
+                                "audio buffer drained without clean EOF; suppressing premature TrackFinished"
+                            );
                         }
                     } else if !paused {
                         let pos = clock.position_secs();
@@ -1536,6 +1766,18 @@ mod tests {
     }
 
     #[test]
+    fn playback_clock_requires_explicit_clean_eof_before_track_finished() {
+        let clock = PlaybackClock::new(12.5);
+        assert!(!clock.is_started());
+        assert!(!clock.is_cancelled());
+        assert!(!clock.is_finished_cleanly());
+
+        clock.mark_finished_cleanly();
+        assert!(clock.is_finished_cleanly());
+        assert!(!clock.is_cancelled());
+    }
+
+    #[test]
     fn classifies_youtube_bot_check_rate_limit_and_unavailable_errors() {
         let (kind, msg) = classify_playback_failure(
             "LOGIN_REQUIRED: Sign in to confirm you’re not a bot",
@@ -1554,6 +1796,14 @@ mod tests {
 
         let (kind, msg) = classify_playback_failure(
             "The current session has been rate-limited by YouTube for up to an hour.",
+            "",
+            "",
+        );
+        assert_eq!(kind, PlaybackFailureKind::YouTubeRateLimited);
+        assert!(msg.to_lowercase().contains("rate-limited"));
+
+        let (kind, msg) = classify_playback_failure(
+            "InnerTube WEB_REMIX HTTP status: HTTP status client error (403 Forbidden) for url (https://music.youtube.com/youtubei/v1/player?prettyPrint=false)",
             "",
             "",
         );
@@ -1644,6 +1894,7 @@ mod tests {
         let http = resolver.http().clone();
         let clock_clone = Arc::clone(&clock);
         let video_stream = track.video.clone();
+        let video_slot: VideoTaskSlot = Arc::new(Mutex::new(None));
         let task = tokio::spawn(async move {
             if let Err(err) = run_in_process_media_pipeline(
                 http,
@@ -1652,8 +1903,9 @@ mod tests {
                 0.0,
                 0.5,
                 true,
-                true,
+                Arc::new(AtomicBool::new(true)),
                 clock_clone,
+                video_slot,
                 audio_tx,
                 frame_tx,
                 overlay_tx,
@@ -1692,6 +1944,7 @@ mod tests {
         }
 
         if !got_frame && let Some(v) = video_stream {
+            let never = AtomicBool::new(false);
             let header = crate::stream::fetch_exact_range(
                 resolver.http(),
                 &v.url,
@@ -1699,6 +1952,7 @@ mod tests {
                 v.init_end.max(v.index_range.1),
                 &v.user_agent,
                 v.cookie_header.as_deref(),
+                &never,
             )
             .await;
             eprintln!(
@@ -1730,6 +1984,163 @@ mod tests {
             got_frame,
             "expected at least one decoded OpenH264 BGRA video frame"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live test on r6L-GUOAhGo (MAPHRA Doomed): verifies 35s+ streaming and seamless video toggle"]
+    async fn live_maphra_doomed_streams_past_35s_and_toggles_video_without_audio_glitch()
+    -> Result<()> {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("twir_desktop=debug")
+            .with_test_writer()
+            .try_init();
+        let store = crate::config::AppStore::open_default()?;
+        let cfg = store.load_config();
+        eprintln!("[live] cookies_browser={:?}", cfg.youtube_cookies_browser);
+        let cache_dir = store.media_cache_dir();
+        let cookies_file = store.youtube_cookies_path();
+
+        let rt = tokio::runtime::Handle::current();
+        let (player, mut events) = NativeAudioPlayer::spawn(
+            &rt,
+            cache_dir,
+            cookies_file,
+            Arc::new(DuckingState::new()),
+            0, // muted so test does not blast speakers
+            true,
+            true,
+            None,
+            cfg.youtube_cookies_browser.clone(),
+        );
+
+        player.play("r6L-GUOAhGo".to_owned(), 0.0);
+
+        let start = Instant::now();
+        let mut first_frame_at = None;
+        let mut last_logged_status = String::new();
+        while start.elapsed() < Duration::from_secs(35) {
+            if let Ok(ev) = events.try_recv() {
+                anyhow::bail!("unexpected player event during startup: {ev:?}");
+            }
+            let snap = player.snapshot();
+            let status_str = format!(
+                "{:?} src={:?} pos={:.2} frame={}",
+                snap.status,
+                snap.engine_source,
+                snap.position_secs,
+                player.latest_video_frame().is_some()
+            );
+            if status_str != last_logged_status {
+                eprintln!(
+                    "[live startup +{:.1}s] {status_str}",
+                    start.elapsed().as_secs_f64()
+                );
+                last_logged_status = status_str;
+            }
+            if snap.status == PlaybackStatus::Playing && player.latest_video_frame().is_some() {
+                first_frame_at = Some(snap.position_secs);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let pos_initial = first_frame_at.context("timed out waiting for Playing + video frame")?;
+        eprintln!("[live] started playing MAPHRA Doomed with video at pos={pos_initial:.2}s");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let pos_before_off = player.snapshot().position_secs;
+        player.set_video_enabled(false);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let snap_after_off = player.snapshot();
+        eprintln!(
+            "[live] after Video OFF: status={:?} pos={:.2}s (was {:.2}s) has_frame={}",
+            snap_after_off.status,
+            snap_after_off.position_secs,
+            pos_before_off,
+            player.latest_video_frame().is_some()
+        );
+        assert_eq!(snap_after_off.status, PlaybackStatus::Playing);
+        assert!(
+            snap_after_off.position_secs >= pos_before_off + 0.3,
+            "audio rewound or paused on Video OFF: before={pos_before_off:.2}s after={:.2}s",
+            snap_after_off.position_secs
+        );
+        assert!(
+            player.latest_video_frame().is_none(),
+            "video frame should clear on Video OFF"
+        );
+
+        let pos_before_on = player.snapshot().position_secs;
+        player.set_video_enabled(true);
+        let toggle_on_start = Instant::now();
+        let mut resumed_frame = false;
+        let mut min_pos_seen = pos_before_on;
+        let mut saw_non_playing = false;
+        while toggle_on_start.elapsed() < Duration::from_secs(10) {
+            if let Ok(ev) = events.try_recv() {
+                anyhow::bail!("unexpected player event during Video ON: {ev:?}");
+            }
+            let snap = player.snapshot();
+            if snap.status != PlaybackStatus::Playing {
+                saw_non_playing = true;
+            }
+            if snap.position_secs < min_pos_seen {
+                min_pos_seen = snap.position_secs;
+            }
+            if player.latest_video_frame().is_some() {
+                resumed_frame = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let snap_after_on = player.snapshot();
+        eprintln!(
+            "[live] after Video ON ({:.0}ms): status={:?} pos={:.2}s (before={:.2}s, min={:.2}s) resumed_frame={}",
+            toggle_on_start.elapsed().as_secs_f64() * 1000.0,
+            snap_after_on.status,
+            snap_after_on.position_secs,
+            pos_before_on,
+            min_pos_seen,
+            resumed_frame
+        );
+        assert!(!saw_non_playing, "audio left Playing state on Video ON!");
+        assert!(
+            min_pos_seen >= pos_before_on - 0.05,
+            "audio rewound on Video ON: before={pos_before_on:.2}s min={min_pos_seen:.2}s"
+        );
+        assert!(resumed_frame, "video frames did not resume after Video ON");
+
+        let sustain_start = Instant::now();
+        let mut last_pos = snap_after_on.position_secs;
+        while player.snapshot().position_secs < 33.0
+            && sustain_start.elapsed() < Duration::from_secs(38)
+        {
+            if let Ok(ev) = events.try_recv() {
+                anyhow::bail!("premature player event at pos={last_pos:.2}s: {ev:?}");
+            }
+            let snap = player.snapshot();
+            assert_eq!(
+                snap.status,
+                PlaybackStatus::Playing,
+                "unexpected status {:?} at pos={:.2}s",
+                snap.status,
+                snap.position_secs
+            );
+            assert!(
+                snap.position_secs >= last_pos - 0.05,
+                "clock went backwards: {last_pos:.2}s -> {:.2}s",
+                snap.position_secs
+            );
+            last_pos = snap.position_secs;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        eprintln!("[live] sustained playback reached pos={last_pos:.2}s cleanly with zero errors!");
+        assert!(
+            last_pos >= 32.5,
+            "expected sustained playback past 32.5s, only reached {last_pos:.2}s"
+        );
+
+        player.stop();
         Ok(())
     }
 }
