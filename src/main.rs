@@ -64,33 +64,35 @@ fn main() {
     let app_rt = Arc::clone(&rt);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
+        .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::theme::apply_beta_theme(cx);
 
             let (init_w, init_h) = launch.window_size.unwrap_or((1180., 760.));
-            let bounds = Bounds::centered(None, size(px(init_w), px(init_h)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(560.), px(480.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Twir Desktop".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let options = ui::main_window_options((init_w, init_h), cx);
 
             let store = store.clone();
             let rt = Arc::clone(&app_rt);
             let launch_opts = launch.clone();
-            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+            match gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| ui::TwirDesktopApp::new(store, rt, launch_opts, window, cx))
             }) {
-                tracing::error!(error = %err, "failed to open main window");
+                Ok((_, app_entity)) => {
+                    // Keep the root app entity alive when the main window is closed to tray.
+                    cx.set_global(MainAppKeeper(app_entity));
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to open main window");
+                }
             }
             cx.activate(true);
         });
 }
+
+struct MainAppKeeper(#[allow(dead_code)] Entity<ui::TwirDesktopApp>);
+
+impl Global for MainAppKeeper {}
 
 fn parse_launch_options() -> ui::LaunchOptions {
     let mut opts = ui::LaunchOptions::default();

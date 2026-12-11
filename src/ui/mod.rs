@@ -203,7 +203,8 @@ pub struct TwirDesktopApp {
     _tray: TrayService,
     minimize_to_tray_flag: Arc<AtomicBool>,
     pub(crate) history: TrackHistoryStore,
-    main_window: AnyWindowHandle,
+    main_window: Option<AnyWindowHandle>,
+    main_window_size: (f32, f32),
     main_window_display_id: Option<DisplayId>,
     pub(crate) mini_player_window: Option<WindowHandle<MiniPlayerView>>,
     mini_player_tx: tokio::sync::watch::Sender<MiniPlayerSnapshot>,
@@ -357,6 +358,52 @@ pub struct TwirDesktopApp {
     pub(crate) tr_user_denied_input: Entity<InputState>,
 
     _subscriptions: Vec<Subscription>,
+    window_subscriptions: Vec<Subscription>,
+}
+
+/// Builds standard [`WindowOptions`] for the main Twir Desktop window (initial launch & reopen from tray).
+pub fn main_window_options(size_pair: (f32, f32), cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(size_pair.0), px(size_pair.1)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(560.), px(480.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Twir Desktop".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn register_main_window_close_handler(
+    window: &mut Window,
+    minimize_to_tray_flag: &Arc<AtomicBool>,
+    cx: &mut Context<TwirDesktopApp>,
+) {
+    let close_tray_flag = Arc::clone(minimize_to_tray_flag);
+    let weak_app = cx.weak_entity();
+    window.on_window_should_close(cx, move |window, cx| {
+        let b = window.bounds();
+        let size_pair = (
+            f32::from(b.size.width).clamp(560., 3840.),
+            f32::from(b.size.height).clamp(480., 2160.),
+        );
+        if close_tray_flag.load(Ordering::Relaxed) {
+            // Allow the OS/WM to actually close the window (works cleanly on tiling Wayland
+            // compositors like Hyprland/Sway and hides the taskbar entry on Windows) while the
+            // app stays alive in the system tray via `QuitMode::Explicit`.
+            let _ = weak_app.update(cx, |app, _| {
+                app.main_window = None;
+                app.main_window_size = size_pair;
+                app.window_subscriptions.clear();
+                app.retired_video_frames.clear();
+            });
+            true
+        } else {
+            cx.quit();
+            true
+        }
+    });
 }
 
 impl TwirDesktopApp {
@@ -417,16 +464,9 @@ impl TwirDesktopApp {
         let minimize_to_tray_flag = Arc::new(AtomicBool::new(config.minimize_to_tray));
         let history = TrackHistoryStore::load(store.history_path());
 
-        let close_tray_flag = Arc::clone(&minimize_to_tray_flag);
-        window.on_window_should_close(cx, move |window, _cx| {
-            if close_tray_flag.load(Ordering::Relaxed) {
-                window.minimize_window();
-                false
-            } else {
-                true
-            }
-        });
+        register_main_window_close_handler(window, &minimize_to_tray_flag, cx);
         let main_window_handle = window.window_handle();
+        let main_window_size = launch.window_size.unwrap_or((1180., 760.));
         let main_window_display_id = window.display(cx).map(|d| d.id());
         let main_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
             this.main_window_display_id = window.display(cx).map(|d| d.id());
@@ -607,8 +647,9 @@ impl TwirDesktopApp {
             }
         });
 
-        let mut subscriptions = vec![volume_sub, seek_sub, main_bounds_sub];
-        subscriptions.push(cx.subscribe(
+        let subscriptions = vec![volume_sub, seek_sub];
+        let mut window_subscriptions = vec![main_bounds_sub];
+        window_subscriptions.push(cx.subscribe(
             &settings_search_input,
             |_this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -616,32 +657,29 @@ impl TwirDesktopApp {
                 }
             },
         ));
-        subscriptions.push(
-            cx.subscribe(
-                &channel_id_input,
-                |this, _, event: &InputEvent, cx| match event {
-                    InputEvent::Change => this.schedule_app_autosave(cx),
-                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
-                        this.save_discord_and_app_settings_silent(cx);
-                    }
-                    InputEvent::Focus => {}
-                },
-            ),
-        );
+        window_subscriptions.push(cx.subscribe(
+            &channel_id_input,
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.schedule_app_autosave(cx),
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    this.save_discord_and_app_settings_silent(cx);
+                }
+                InputEvent::Focus => {}
+            },
+        ));
         for obs_in in [&obs_url_input, &obs_password_input] {
-            subscriptions.push(cx.subscribe(
-                obs_in,
-                |this, _, event: &InputEvent, cx| match event {
+            window_subscriptions.push(cx.subscribe(obs_in, |this, _, event: &InputEvent, cx| {
+                match event {
                     InputEvent::Change => this.schedule_obs_autosave(cx),
                     InputEvent::Blur | InputEvent::PressEnter { .. } => {
                         this.autosave_obs_ws_settings(cx);
                     }
                     InputEvent::Focus => {}
-                },
-            ));
+                }
+            }));
         }
         for hk_in in &hotkey_inputs {
-            subscriptions.push(cx.subscribe(hk_in, |this, _, event: &InputEvent, cx| {
+            window_subscriptions.push(cx.subscribe(hk_in, |this, _, event: &InputEvent, cx| {
                 if this.ignore_hotkey_input_events {
                     return;
                 }
@@ -677,7 +715,7 @@ impl TwirDesktopApp {
             &tr_user_max_input,
             &tr_user_denied_input,
         ] {
-            subscriptions.push(cx.subscribe(sr_in, |this, _, event: &InputEvent, cx| {
+            window_subscriptions.push(cx.subscribe(sr_in, |this, _, event: &InputEvent, cx| {
                 if this.ignore_sr_input_events {
                     return;
                 }
@@ -778,15 +816,16 @@ impl TwirDesktopApp {
         })
         .detach();
 
-        let os_media_window_handle = main_window_handle;
         cx.spawn(async move |this, cx| {
             while let Some(cmd) = os_media_rx.recv().await {
                 match cmd {
                     OsMediaCommand::Raise => {
-                        let _ = os_media_window_handle.update(cx, |_, window, cx| {
-                            window.activate_window();
-                            cx.activate(true);
-                        });
+                        if this
+                            .update(cx, |app, cx| app.show_or_reopen_main_window(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     OsMediaCommand::Quit => {
                         cx.update(|cx| cx.quit());
@@ -811,10 +850,12 @@ impl TwirDesktopApp {
             while let Some(action) = tray_rx.recv().await {
                 match action {
                     TrayAction::ShowWindow => {
-                        let _ = main_window_handle.update(cx, |_, window, cx| {
-                            window.activate_window();
-                            cx.activate(true);
-                        });
+                        if this
+                            .update(cx, |app, cx| app.show_or_reopen_main_window(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     TrayAction::ToggleMiniPlayer => {
                         if this
@@ -905,7 +946,8 @@ impl TwirDesktopApp {
             _tray: tray,
             minimize_to_tray_flag,
             history,
-            main_window: main_window_handle,
+            main_window: Some(main_window_handle),
+            main_window_size,
             main_window_display_id,
             mini_player_window: None,
             mini_player_tx: tokio::sync::watch::channel(MiniPlayerSnapshot::default()).0,
@@ -1045,6 +1087,7 @@ impl TwirDesktopApp {
             tr_user_max_input,
             tr_user_denied_input,
             _subscriptions: subscriptions,
+            window_subscriptions,
         };
 
         if let Some(url) = app.profile.as_ref().and_then(|p| p.avatar.clone()) {
@@ -1418,7 +1461,9 @@ impl TwirDesktopApp {
             _ => true,
         };
         if changed {
-            if let Some(old) = self.video_frame.take() {
+            if let Some(old) = self.video_frame.take()
+                && self.main_window.is_some()
+            {
                 self.retired_video_frames.push(old);
             }
             self.video_frame = next;
@@ -1523,7 +1568,10 @@ impl TwirDesktopApp {
         self.config.video_enabled = enabled;
         let _ = self.store.save_config(&self.config);
         self.audio.set_video_enabled(enabled);
-        if !enabled && let Some(old) = self.video_frame.take() {
+        if !enabled
+            && let Some(old) = self.video_frame.take()
+            && self.main_window.is_some()
+        {
             self.retired_video_frames.push(old);
         }
         if let Some(remote) = &self.remote_playback
@@ -4506,7 +4554,7 @@ impl TwirDesktopApp {
             self.persist_mini_player_position(pos);
         }
         let mini_handle = self.mini_player_window.take();
-        let main_window = self.main_window;
+        self.show_or_reopen_main_window(cx);
         cx.notify();
         cx.defer(move |cx| {
             if let Some(handle) = mini_handle {
@@ -4514,11 +4562,258 @@ impl TwirDesktopApp {
                     window.remove_window();
                 });
             }
-            let _ = main_window.update(cx, |_, window, cx| {
+        });
+    }
+
+    /// Brings the main window to the foreground, or re-opens it if it was closed to the system tray.
+    pub(crate) fn show_or_reopen_main_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.main_window {
+            let activated = handle.update(cx, |_, window, cx| {
                 window.activate_window();
                 cx.activate(true);
             });
+            if activated.is_ok() {
+                return;
+            }
+            self.main_window = None;
+        }
+
+        let app_entity = cx.entity();
+        let size_pair = self.main_window_size;
+        cx.defer(move |cx| {
+            let options = main_window_options(size_pair, cx);
+            let app_for_build = app_entity.clone();
+            match gpui_kit::open_window(options, cx, move |window, cx| {
+                app_for_build.update(cx, |app, cx| {
+                    app.attach_main_window(window, cx);
+                });
+                app_for_build
+            }) {
+                Ok((handle, _)) => {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to reopen main window from tray");
+                }
+            }
         });
+    }
+
+    /// Re-binds window-scoped inputs, bounds observer, and close handler when reopening from tray.
+    fn attach_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        register_main_window_close_handler(window, &self.minimize_to_tray_flag, cx);
+        self.main_window = Some(window.window_handle());
+        self.main_window_display_id = window.display(cx).map(|d| d.id());
+        self.retired_video_frames.clear();
+
+        let read_val = |input: &Entity<InputState>, cx: &Context<Self>| -> String {
+            input.read(cx).value().to_string()
+        };
+
+        let origin_val = read_val(&self.origin_input, cx);
+        let client_id_val = read_val(&self.client_id_input, cx);
+        let channel_id_val = read_val(&self.channel_id_input, cx);
+        let platform_id_val = read_val(&self.platform_id_input, cx);
+        let obs_url_val = read_val(&self.obs_url_input, cx);
+        let obs_password_val = read_val(&self.obs_password_input, cx);
+        let brb_text_val = read_val(&self.brb_text_input, cx);
+        let fallback_add_val = read_val(&self.fallback_add_input, cx);
+        let fallback_filter_val = read_val(&self.fallback_filter_input, cx);
+        let lyrics_search_val = read_val(&self.lyrics_search_input, cx);
+        let settings_search_val = read_val(&self.settings_search_input, cx);
+        let hotkey_vals: [String; HotkeyAction::ALL.len()] =
+            std::array::from_fn(|i| read_val(&self.hotkey_inputs[i], cx));
+
+        self.origin_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://twir.app")
+                .default_value(origin_val)
+        });
+        self.client_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Public OAuth Client ID from Twir -> Applications")
+                .default_value(client_id_val)
+        });
+        self.channel_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional Twir Channel UUID (auto-filled when userinfo is available)")
+                .default_value(channel_id_val)
+        });
+        self.platform_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Twitch numeric user ID (to resolve UUID)")
+                .default_value(platform_id_val)
+        });
+        self.obs_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ws://127.0.0.1:4455")
+                .default_value(obs_url_val)
+        });
+        self.obs_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("OBS WebSocket password (optional)")
+                .masked(true)
+                .default_value(obs_password_val)
+        });
+        self.brb_text_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional BRB overlay text (e.g. Grabbing coffee)")
+                .default_value(brb_text_val)
+        });
+        self.hotkey_inputs = std::array::from_fn(|i| {
+            let action = HotkeyAction::ALL[i];
+            let val = hotkey_vals[i].clone();
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(action.placeholder())
+                    .default_value(val)
+            })
+        });
+
+        self.sr_max_requests_input = cx.new(|cx| InputState::new(window, cx).default_value("100"));
+        self.sr_skip_votes_input = cx.new(|cx| InputState::new(window, cx).default_value("3"));
+        self.sr_user_max_input = cx.new(|cx| InputState::new(window, cx).default_value("5"));
+        self.sr_user_watch_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
+        self.sr_user_messages_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
+        self.sr_user_follow_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
+        self.sr_song_min_len_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
+        self.sr_song_max_len_input = cx.new(|cx| InputState::new(window, cx).default_value("600"));
+        self.sr_song_min_views_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
+
+        self.deny_users_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add username or ID..."));
+        self.deny_words_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add blocked word..."));
+        self.deny_songs_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add YouTube video ID..."));
+        self.deny_channels_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add YouTube channel ID..."));
+        self.deny_artists_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add artist name..."));
+
+        self.fallback_add_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search YouTube or paste video / playlist URLs...")
+                .default_value(fallback_add_val)
+        });
+        self.fallback_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter playlist tracks...")
+                .default_value(fallback_filter_val)
+        });
+        self.lyrics_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Artist - Song title")
+                .default_value(lyrics_search_val)
+        });
+        self.settings_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search settings…")
+                .default_value(settings_search_val)
+        });
+
+        self.tr_now_playing_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_not_enabled_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_no_text_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_online_only_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_requested_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_not_found_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_already_queued_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_max_len_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_min_len_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_min_views_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_user_max_input = cx.new(|cx| InputState::new(window, cx));
+        self.tr_user_denied_input = cx.new(|cx| InputState::new(window, cx));
+
+        let mut subs = vec![cx.observe_window_bounds(window, |this, window, cx| {
+            this.main_window_display_id = window.display(cx).map(|d| d.id());
+        })];
+        subs.push(cx.subscribe(
+            &self.settings_search_input,
+            |_this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe(
+            &self.channel_id_input,
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.schedule_app_autosave(cx),
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    this.save_discord_and_app_settings_silent(cx);
+                }
+                InputEvent::Focus => {}
+            },
+        ));
+        for obs_in in [&self.obs_url_input, &self.obs_password_input] {
+            subs.push(
+                cx.subscribe(obs_in, |this, _, event: &InputEvent, cx| match event {
+                    InputEvent::Change => this.schedule_obs_autosave(cx),
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.autosave_obs_ws_settings(cx);
+                    }
+                    InputEvent::Focus => {}
+                }),
+            );
+        }
+        for hk_in in &self.hotkey_inputs {
+            subs.push(cx.subscribe(hk_in, |this, _, event: &InputEvent, cx| {
+                if this.ignore_hotkey_input_events {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => this.schedule_hotkeys_autosave(cx),
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.save_hotkeys_silent(cx);
+                    }
+                    InputEvent::Focus => {}
+                }
+            }));
+        }
+        for sr_in in [
+            &self.sr_max_requests_input,
+            &self.sr_skip_votes_input,
+            &self.sr_user_max_input,
+            &self.sr_user_watch_input,
+            &self.sr_user_messages_input,
+            &self.sr_user_follow_input,
+            &self.sr_song_min_len_input,
+            &self.sr_song_max_len_input,
+            &self.sr_song_min_views_input,
+            &self.tr_now_playing_input,
+            &self.tr_not_enabled_input,
+            &self.tr_no_text_input,
+            &self.tr_online_only_input,
+            &self.tr_requested_input,
+            &self.tr_not_found_input,
+            &self.tr_already_queued_input,
+            &self.tr_max_len_input,
+            &self.tr_min_len_input,
+            &self.tr_min_views_input,
+            &self.tr_user_max_input,
+            &self.tr_user_denied_input,
+        ] {
+            subs.push(cx.subscribe(sr_in, |this, _, event: &InputEvent, cx| {
+                if this.ignore_sr_input_events {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => this.schedule_sr_autosave(cx),
+                    InputEvent::Blur => this.save_sr_settings(cx),
+                    InputEvent::Focus | InputEvent::PressEnter { .. } => {}
+                }
+            }));
+        }
+
+        self.window_subscriptions = subs;
+        self.sr_settings_dirty = self.sr_settings.is_some();
+        self.volume_slider_dirty = true;
+        self.last_seek_slider_val = -1;
+        cx.notify();
     }
 
     pub(crate) fn toggle_mini_player_pin(

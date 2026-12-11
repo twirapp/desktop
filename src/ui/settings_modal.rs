@@ -1437,8 +1437,8 @@ impl TwirDesktopApp {
                 false,
             ))
             .child(setting_row(
-                "Minimize to tray on close",
-                "Keep music, hotkeys, and OBS bridge alive when closing the main window.",
+                "Close to system tray",
+                "Hide to the system tray instead of quitting when closing the main window. Turn off to quit immediately.",
                 toggle_switch(
                     "modal-minimize-tray",
                     tray_on,
