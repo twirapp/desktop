@@ -335,27 +335,23 @@ impl TwirDesktopApp {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .children(self.audio_snapshot.ffmpeg_path.is_some().then(
-                                        || {
-                                            cinema_icon_label_btn(
-                                                "cinema-toggle-video",
-                                                if show_video { "image" } else { "video" },
-                                                if show_video { "Cover" } else { "Video" },
-                                                false,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if show_video {
-                                                        this.lyrics_show_video = false;
-                                                    } else {
-                                                        this.lyrics_show_video = true;
-                                                        if !this.config.video_enabled {
-                                                            this.toggle_video_enabled(true, cx);
-                                                            return;
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                        },
+                                    .child(cinema_icon_label_btn(
+                                        "cinema-toggle-video",
+                                        if show_video { "image" } else { "video" },
+                                        if show_video { "Cover" } else { "Video" },
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if show_video {
+                                                this.lyrics_show_video = false;
+                                            } else {
+                                                this.lyrics_show_video = true;
+                                                if !this.config.video_enabled {
+                                                    this.toggle_video_enabled(true, cx);
+                                                    return;
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
                                     ))
                                     .child(cinema_icon_label_btn(
                                         "cinema-manual-search-toggle",

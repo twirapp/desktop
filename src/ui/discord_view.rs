@@ -280,17 +280,13 @@ impl TwirDesktopApp {
     }
 
     pub(crate) fn render_app_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ytdlp_ok = self.audio_snapshot.ytdlp_path.is_some();
-        let ffmpeg_ok = self.audio_snapshot.ffmpeg_path.is_some();
-
-        let ytdlp_label = match &self.audio_snapshot.ytdlp_path {
-            Some(path) => path.display().to_string(),
-            None => "Not installed — click Install / Update yt-dlp above".to_owned(),
-        };
-        let ffmpeg_label = match &self.audio_snapshot.ffmpeg_path {
-            Some(path) => path.display().to_string(),
-            None => "Not found (bundled automatically in release builds)".to_owned(),
-        };
+        let resolver_label = self
+            .audio_snapshot
+            .engine_source
+            .as_deref()
+            .map(|src| format!("Built-in Rust · active: {src}"))
+            .unwrap_or_else(|| "Built-in InnerTube + QuickJS (no yt-dlp needed)".to_owned());
+        let decoders_label = "Built-in Symphonia + Opus + OpenH264 (no ffmpeg needed)".to_owned();
 
         let saved_cookies_count = self.store.count_saved_youtube_cookies();
         let update_available = matches!(self.update_status, UpdateStatus::Available { .. });
@@ -462,22 +458,10 @@ impl TwirDesktopApp {
                     .child(
                         section_panel(
                             "Native Media Engine",
-                            Some("Streams YouTube audio & video directly through yt-dlp, ffmpeg, and Rodio."),
+                            Some("100% built-in Rust playback — streams YouTube audio & H.264 video in-process with zero external binaries."),
                             Some(
-                                action_btn_sm(
-                                    "install-ytdlp-btn",
-                                    BtnVariant::Secondary,
-                                    Some("download"),
-                                    if self.ytdlp_installing {
-                                        "Downloading..."
-                                    } else {
-                                        "Install / Update yt-dlp"
-                                    },
-                                    cx.listener(|this, _, _, cx| {
-                                        this.install_managed_ytdlp(cx);
-                                    }),
-                                )
-                                .into_any_element(),
+                                pill_badge("Native Rust", BadgeTone::Success, true)
+                                    .into_any_element(),
                             ),
                         )
                         .child(
@@ -486,9 +470,8 @@ impl TwirDesktopApp {
                                 .flex()
                                 .flex_col()
                                 .gap_3()
-                                .child(binary_status_row("yt-dlp", &ytdlp_label, ytdlp_ok))
-                                .child(binary_status_row("ffmpeg", &ffmpeg_label, ffmpeg_ok))
-                                .children(self.ytdlp_feedback.as_ref().map(inline_feedback_banner))
+                                .child(binary_status_row("Resolver", &resolver_label, true))
+                                .child(binary_status_row("Decoders", &decoders_label, true))
                                 .child(
                                     div()
                                         .pt_1()
@@ -633,28 +616,13 @@ impl TwirDesktopApp {
                                                 .text_xs()
                                                 .text_color(theme::ink_muted())
                                                 .child(
-                                                    "Cookies stay local on your PC (private 0600 file, never uploaded) and are passed only to local yt-dlp.",
+                                                    "Zen & Firefox cookies are read directly in Rust; Chrome/Helium/Brave/Edge/Safari users can paste cookies.txt from clipboard. Cookies stay local (private 0600 file).",
                                                 ),
                                         )
                                         .children(
                                             self.cookies_help_open
                                                 .then(|| render_youtube_cookies_guide(cx)),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .pt_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::ink_muted())
-                                                .child("Custom yt-dlp path (optional)"),
-                                        )
-                                        .child(beta_input(&self.ytdlp_path_input)),
                                 ),
                         ),
                     )
@@ -717,7 +685,7 @@ impl TwirDesktopApp {
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme::ink_muted())
-                                                        .child("Levels loud and quiet YouTube videos evenly via ffmpeg dynaudnorm."),
+                                                        .child("Levels loud and quiet YouTube tracks evenly using YouTube loudness metadata (-14 LUFS)."),
                                                 ),
                                         )
                                         .child(toggle_switch(
@@ -1068,8 +1036,8 @@ fn render_youtube_cookies_guide(cx: &mut Context<TwirDesktopApp>) -> Div {
         .gap_3()
         .child(step(
             "1",
-            "From Browser (easiest, 1 click)",
-            "Make sure you are signed in to youtube.com in your browser, then select it above. On Windows, Chrome/Edge/Brave lock their cookie database while running — Firefox works while open, or use Option 2/3 below.",
+            "Zen or Firefox (easiest, 1 click)",
+            "Make sure you are signed in to youtube.com in Zen or Firefox, then click Auto-detect & Test or pick the browser above. Cookies are read directly in Rust even while the browser is open.",
         ))
         .child(
             div()

@@ -84,18 +84,16 @@ pub struct AppConfig {
     pub cached_profile: Option<CachedUserProfile>,
     /// Whether this desktop app outputs Song Requests YouTube audio locally.
     pub local_audio_enabled: bool,
-    /// Whether native GPU video frames are rendered inside the Player card (requires `ffmpeg`).
+    /// Whether native GPU video frames are rendered inside the Player card (decoded in-process via OpenH264).
     pub video_enabled: bool,
     /// Optional OS audio output device name (`None` = system default).
     pub audio_output_device: Option<String>,
     /// Local volume multiplier (0..=100), kept in sync with Twir SR volume.
     pub volume: u8,
-    /// Optional custom path to the `yt-dlp` binary; auto-detected from PATH if empty.
-    pub ytdlp_path: String,
-    /// Optional browser name passed to `yt-dlp --cookies-from-browser` (e.g. `chrome`, `firefox`).
+    /// Optional cookie source for signed-in YouTube InnerTube playback (`""`, `"zen"`, `"firefox"`, or `"file"`).
     #[serde(default)]
     pub youtube_cookies_browser: String,
-    /// Enable dynamic loudness normalization (`ffmpeg dynaudnorm`) for YouTube playback.
+    /// Enable loudness normalization using YouTube's `-14 LUFS` `loudnessDb` metadata.
     #[serde(default)]
     pub audio_normalize: bool,
     /// Automatically lower Song Requests volume while the streamer speaks into the microphone.
@@ -167,7 +165,6 @@ impl Default for AppConfig {
             video_enabled: true,
             audio_output_device: None,
             volume: 50,
-            ytdlp_path: String::new(),
             youtube_cookies_browser: String::new(),
             audio_normalize: false,
             auto_ducking_enabled: false,
@@ -321,10 +318,6 @@ impl AppStore {
 
     pub fn tokens_path(&self) -> PathBuf {
         self.data_dir.join("tokens.json")
-    }
-
-    pub fn bin_dir(&self) -> PathBuf {
-        self.data_dir.join("bin")
     }
 
     pub fn media_cache_dir(&self) -> PathBuf {

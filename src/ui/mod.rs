@@ -45,8 +45,7 @@ use crate::obs_ws::{ObsBridgeService, ObsConfig, ObsSnapshot};
 use crate::overlay_server::{OverlayMetadata, OverlayServerHandle};
 use crate::player::{
     COOKIES_SOURCE_FILE, CookieProbeReport, NativeAudioPlayer, PlaybackFailureKind, PlaybackStatus,
-    PlayerEvent, PlayerSnapshot, download_managed_ytdlp, list_output_devices,
-    probe_youtube_cookies,
+    PlayerEvent, PlayerSnapshot, list_output_devices, probe_youtube_cookies,
 };
 use crate::system_media::{
     OsMediaCommand, OsMediaControlsService, PublishedOsMedia, SystemNowPlayingService,
@@ -160,7 +159,6 @@ enum BgEvent {
         channel_id: Uuid,
         label: String,
     },
-    YtdlpInstalled(Result<String, String>),
     CookiesProbed(Result<CookieProbeReport, String>),
     ReleaseNotesLoaded {
         title: String,
@@ -260,12 +258,10 @@ pub struct TwirDesktopApp {
     pub(crate) audio_snapshot: PlayerSnapshot,
     pub(crate) discord_status: DiscordRpcStatus,
     pub(crate) update_status: UpdateStatus,
-    pub(crate) ytdlp_installing: bool,
     pub(crate) cookies_help_open: bool,
     pub(crate) cookies_probing: bool,
     pub(crate) cookies_probe_report: Option<CookieProbeReport>,
     pub(crate) overlay_feedback: Option<InlineFeedback>,
-    pub(crate) ytdlp_feedback: Option<InlineFeedback>,
     pub(crate) cookies_feedback: Option<InlineFeedback>,
     pub(crate) audio_processing_feedback: Option<InlineFeedback>,
     pub(crate) desktop_behavior_feedback: Option<InlineFeedback>,
@@ -289,7 +285,6 @@ pub struct TwirDesktopApp {
     pub(crate) client_id_input: Entity<InputState>,
     pub(crate) channel_id_input: Entity<InputState>,
     pub(crate) platform_id_input: Entity<InputState>,
-    pub(crate) ytdlp_path_input: Entity<InputState>,
     pub(crate) obs_url_input: Entity<InputState>,
     pub(crate) obs_password_input: Entity<InputState>,
     pub(crate) brb_text_input: Entity<InputState>,
@@ -368,7 +363,6 @@ impl TwirDesktopApp {
         });
         let (audio, mut player_events) = NativeAudioPlayer::spawn(
             rt.handle(),
-            store.bin_dir(),
             store.media_cache_dir(),
             store.youtube_cookies_path(),
             ducking.state(),
@@ -376,7 +370,6 @@ impl TwirDesktopApp {
             config.video_enabled,
             config.audio_normalize,
             config.audio_output_device.clone(),
-            config.ytdlp_path.clone(),
             config.youtube_cookies_browser.clone(),
         );
         let obs = ObsBridgeService::spawn(
@@ -468,11 +461,6 @@ impl TwirDesktopApp {
         });
         let platform_id_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Twitch numeric user ID (to resolve UUID)")
-        });
-        let ytdlp_path_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Leave empty to auto-detect yt-dlp")
-                .default_value(config.ytdlp_path.clone())
         });
         let obs_url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -847,12 +835,10 @@ impl TwirDesktopApp {
             audio_snapshot,
             discord_status,
             update_status: UpdateStatus::Idle,
-            ytdlp_installing: false,
             cookies_help_open: false,
             cookies_probing: false,
             cookies_probe_report: None,
             overlay_feedback: None,
-            ytdlp_feedback: None,
             cookies_feedback: None,
             audio_processing_feedback: None,
             desktop_behavior_feedback: None,
@@ -873,7 +859,6 @@ impl TwirDesktopApp {
             client_id_input,
             channel_id_input,
             platform_id_input,
-            ytdlp_path_input,
             obs_url_input,
             obs_password_input,
             brb_text_input,
@@ -1175,22 +1160,6 @@ impl TwirDesktopApp {
                 });
                 self.banner_info = Some(format!("Resolved channel {label} -> {channel_id}"));
             }
-            BgEvent::YtdlpInstalled(res) => {
-                self.ytdlp_installing = false;
-                match res {
-                    Ok(path) => {
-                        self.audio.refresh_ytdlp();
-                        self.ytdlp_feedback = Some(InlineFeedback::success(format!(
-                            "Installed yt-dlp at {path}"
-                        )));
-                    }
-                    Err(err) => {
-                        self.ytdlp_feedback = Some(InlineFeedback::danger(format!(
-                            "Failed to install yt-dlp: {err}"
-                        )));
-                    }
-                }
-            }
             BgEvent::CookiesProbed(res) => {
                 self.cookies_probing = false;
                 match res {
@@ -1311,8 +1280,8 @@ impl TwirDesktopApp {
         {
             return;
         }
-        // Only prefetch while playback is actively running; never spawn background yt-dlp
-        // downloads while idle or paused.
+        // Only prefetch while playback is actively running; never resolve upcoming tracks
+        // while idle or paused.
         let Some(remote) = self
             .remote_playback
             .as_ref()
@@ -1453,7 +1422,7 @@ impl TwirDesktopApp {
         self.consecutive_playback_failures = 0;
         self.last_failed_video_id = None;
         self.cookies_feedback = Some(if normalized.is_empty() {
-            InlineFeedback::neutral("Disabled yt-dlp browser cookies.")
+            InlineFeedback::neutral("Disabled YouTube browser cookies.")
         } else if normalized == COOKIES_SOURCE_FILE {
             InlineFeedback::success("Using saved cookies.txt for YouTube playback.")
         } else {
@@ -1492,7 +1461,7 @@ impl TwirDesktopApp {
                 self.consecutive_playback_failures = 0;
                 self.last_failed_video_id = None;
                 self.cookies_feedback = Some(InlineFeedback::success(format!(
-                    "Saved {count} YouTube cookies — active for yt-dlp playback."
+                    "Saved {count} YouTube cookies — active for native playback."
                 )));
                 if let Some(remote) = &self.remote_playback
                     && remote.is_playing
@@ -2838,8 +2807,7 @@ impl TwirDesktopApp {
         } else {
             current.is_some_and(|p| p.is_playing)
         };
-        let has_video = self.audio_snapshot.ffmpeg_path.is_some()
-            && (self.video_frame.is_some() || self.overlay.viewer_count() > 0);
+        let has_video = self.video_frame.is_some() || self.overlay.viewer_count() > 0;
         let video_id = current
             .map(|p| p.video_id.clone())
             .filter(|id| !id.is_empty());
@@ -2919,7 +2887,6 @@ impl TwirDesktopApp {
 
     pub(crate) fn save_discord_and_app_settings(&mut self, cx: &mut Context<Self>) {
         let raw_channel = self.channel_id_input.read(cx).value().trim().to_owned();
-        let ytdlp_path = self.ytdlp_path_input.read(cx).value().trim().to_owned();
 
         let channel_id = if raw_channel.is_empty() {
             None
@@ -2935,7 +2902,6 @@ impl TwirDesktopApp {
         };
 
         self.config.channel_id = channel_id;
-        self.config.ytdlp_path = ytdlp_path.clone();
         self.config.apply_compiled_defaults();
 
         if let Err(err) = self.store.save_config(&self.config) {
@@ -2948,7 +2914,6 @@ impl TwirDesktopApp {
             self.config.discord_rpc_enabled,
             self.config.resolved_discord_app_id(),
         );
-        self.audio.set_ytdlp_override(ytdlp_path);
 
         let api = self.api.clone();
         let origin = self.config.normalized_origin();
@@ -2989,26 +2954,6 @@ impl TwirDesktopApp {
                     )));
                 }
             }
-        });
-    }
-
-    pub(crate) fn install_managed_ytdlp(&mut self, cx: &mut Context<Self>) {
-        if self.ytdlp_installing {
-            return;
-        }
-        self.ytdlp_installing = true;
-        self.ytdlp_feedback = Some(InlineFeedback::info("Downloading latest yt-dlp binary…"));
-        let http = self.api.http().clone();
-        let bin_dir = self.store.bin_dir();
-        let tx = self.bg_tx.clone();
-        cx.notify();
-
-        self.rt.spawn(async move {
-            let result = download_managed_ytdlp(&http, &bin_dir)
-                .await
-                .map(|p| p.display().to_string())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::YtdlpInstalled(result));
         });
     }
 
@@ -3330,8 +3275,6 @@ impl TwirDesktopApp {
         let discord_ok = matches!(self.discord_status, DiscordRpcStatus::Connected { .. });
         let hotkeys_status = self.hotkeys.status();
         let hotkeys_ok = hotkeys_status.is_active();
-        let ytdlp_ok = self.audio_snapshot.ytdlp_path.is_some();
-        let ffmpeg_ok = self.audio_snapshot.ffmpeg_path.is_some();
 
         div()
             .w(sidebar_width)
@@ -3465,12 +3408,12 @@ impl TwirDesktopApp {
                             ))
                             .child(sidebar_status_row(
                                 "Engine",
-                                match (ytdlp_ok, ffmpeg_ok) {
-                                    (true, true) => "Video + Audio",
-                                    (true, false) => "Audio",
-                                    (false, _) => "Missing",
+                                if self.config.video_enabled {
+                                    "Native Video + Audio"
+                                } else {
+                                    "Native Audio"
                                 },
-                                ytdlp_ok,
+                                true,
                             ))
                     }))
                     .children(icon_only.then(|| {
@@ -3489,11 +3432,12 @@ impl TwirDesktopApp {
                             } else {
                                 theme::status_warning()
                             }))
-                            .child(div().size(px(6.)).rounded_full().bg(if ytdlp_ok {
-                                theme::status_success()
-                            } else {
-                                theme::status_warning()
-                            }))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(theme::status_success()),
+                            )
                     }))
                     .child(profile_card)
                     .children((!icon_only).then(|| {
@@ -4324,16 +4268,15 @@ impl TwirDesktopApp {
         }
         self.cookies_probing = true;
         self.cookies_feedback = Some(InlineFeedback::info(
-            "Testing saved cookies and installed browsers with yt-dlp…",
+            "Testing saved cookies.txt, Zen, and Firefox via native InnerTube…",
         ));
-        let ytdlp_override = self.config.ytdlp_path.clone();
-        let bin_dir = self.store.bin_dir();
+        let cache_dir = self.store.media_cache_dir();
         let cookies_file = self.store.youtube_cookies_path();
         let tx = self.bg_tx.clone();
         cx.notify();
 
         self.rt.spawn(async move {
-            let res = probe_youtube_cookies(&ytdlp_override, &bin_dir, &cookies_file)
+            let res = probe_youtube_cookies(&cache_dir, &cookies_file)
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(BgEvent::CookiesProbed(res));

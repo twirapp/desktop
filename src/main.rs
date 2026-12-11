@@ -2,20 +2,25 @@
 
 mod autostart;
 mod config;
+mod cookies;
 mod discord_rpc;
 mod ducking;
+mod ejs;
 mod history;
 mod hotkeys;
+mod innertube;
 mod lyrics;
 mod oauth;
 mod obs_ws;
 mod overlay_server;
 mod player;
+mod stream;
 mod system_media;
 mod tray;
 mod twir_api;
 mod ui;
 mod updater;
+mod video;
 
 use std::sync::Arc;
 

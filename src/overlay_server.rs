@@ -586,7 +586,6 @@ mod tests {
         let dir = tempdir()?;
         let (player, _events) = NativeAudioPlayer::spawn(
             &tokio::runtime::Handle::current(),
-            dir.path().join("bin"),
             dir.path().join("cache"),
             dir.path().join("youtube-cookies.txt"),
             std::sync::Arc::new(crate::ducking::DuckingState::new()),
@@ -594,7 +593,6 @@ mod tests {
             false,
             false,
             None,
-            String::new(),
             String::new(),
         );
 

@@ -263,7 +263,7 @@ impl TwirDesktopApp {
                 lucide("disc-3", 24., theme::ink_muted()).into_any_element()
             });
 
-        let video_active = self.config.video_enabled && self.audio_snapshot.ffmpeg_path.is_some();
+        let video_active = self.config.video_enabled;
         let output_device_label = self
             .config
             .audio_output_device
@@ -327,10 +327,8 @@ impl TwirDesktopApp {
                                 Some(if video_active { "video" } else { "video-off" }),
                                 if video_active {
                                     "Video On"
-                                } else if self.audio_snapshot.ffmpeg_path.is_some() {
-                                    "Video Off"
                                 } else {
-                                    "No ffmpeg"
+                                    "Video Off"
                                 },
                                 cx.listener(move |this, _, _, cx| {
                                     this.toggle_video_enabled(!video_active, cx);

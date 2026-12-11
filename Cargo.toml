@@ -1,6 +1,6 @@
 [package]
 name = "twir-desktop"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Native GPUI desktop companion for Twir: Song Requests player, settings, and cross-platform Discord Rich Presence"
@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6.0"
 discord-rich-presence = "1.1"
@@ -18,17 +19,22 @@ global-hotkey = { version = "0.11", features = ["tracing"] }
 gpui-kit = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 open = "5.4"
+openh264 = "0.9"
 rand = "0.9"
 raw-window-handle = "0.6"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls", "charset", "http2", "system-proxy"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp4", "mp3", "vorbis", "flac", "wav"] }
+rquickjs = "0.15"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rusty-opus = "1"
 semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha1 = "0.10"
 sha2 = "0.10"
 smallvec = "1"
 souvlaki = "0.8"
-stream-download = { version = "0.25", default-features = false, features = ["process", "temp-storage"] }
+symphonia = { version = "0.5", default-features = false, features = ["isomp4", "mkv", "ogg", "aac", "mp3", "pcm", "vorbis", "flac"] }
 thiserror = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time", "io-util", "fs"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
