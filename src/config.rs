@@ -117,6 +117,12 @@ pub struct AppConfig {
     /// Keep running in the system tray when closing the main window.
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    /// Keep the floating Mini-Player pinned always-on-top (`WindowKind::PopUp` vs `Normal`).
+    #[serde(default = "default_true")]
+    pub mini_player_pinned: bool,
+    /// Last saved top-left screen coordinates `(x, y)` of the floating Mini-Player window.
+    #[serde(default)]
+    pub mini_player_position: Option<(f32, f32)>,
     /// Enable local OBS WebSocket v5 direct bridge.
     #[serde(default)]
     pub obs_ws_enabled: bool,
@@ -174,6 +180,8 @@ impl Default for AppConfig {
             last_seen_version: String::new(),
             launch_at_login: false,
             minimize_to_tray: true,
+            mini_player_pinned: true,
+            mini_player_position: None,
             obs_ws_enabled: false,
             obs_ws_url: default_obs_ws_url(),
             obs_ws_password: String::new(),
@@ -588,6 +596,28 @@ mod tests {
 
         store.clear_youtube_cookies()?;
         assert_eq!(store.count_saved_youtube_cookies(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mini_player_config_defaults_and_roundtrip() -> Result<()> {
+        // Older config files without mini-player fields deserialize cleanly with defaults.
+        let legacy: AppConfig = serde_json::from_str("{}")?;
+        assert!(legacy.mini_player_pinned);
+        assert_eq!(legacy.mini_player_position, None);
+
+        let dir = tempdir()?;
+        let store = AppStore::from_dirs(dir.path().join("cfg"), dir.path().join("data"))?;
+        let cfg = AppConfig {
+            mini_player_pinned: false,
+            mini_player_position: Some((1480.5, 912.0)),
+            ..AppConfig::default()
+        };
+        store.save_config(&cfg)?;
+
+        let loaded = store.load_config();
+        assert!(!loaded.mini_player_pinned);
+        assert_eq!(loaded.mini_player_position, Some((1480.5, 912.0)));
         Ok(())
     }
 }
