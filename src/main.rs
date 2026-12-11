@@ -1,5 +1,7 @@
 //! Twir Desktop — native GPUI companion for Twir.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod autostart;
 mod config;
 mod cookies;
