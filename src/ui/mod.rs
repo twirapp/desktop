@@ -31,6 +31,7 @@ use self::components::{
 use self::lyrics_view::LyricsLoadState;
 use self::mini_player::{
     MINI_PLAYER_HEIGHT, MINI_PLAYER_WIDTH, MiniPlayerSnapshot, MiniPlayerView,
+    resolve_mini_player_bounds,
 };
 
 use crate::autostart;
@@ -194,6 +195,8 @@ pub struct TwirDesktopApp {
     _tray: TrayService,
     minimize_to_tray_flag: Arc<AtomicBool>,
     pub(crate) history: TrackHistoryStore,
+    main_window: AnyWindowHandle,
+    main_window_display_id: Option<DisplayId>,
     pub(crate) mini_player_window: Option<WindowHandle<MiniPlayerView>>,
     mini_player_tx: tokio::sync::watch::Sender<MiniPlayerSnapshot>,
     pub(crate) overlay: OverlayServerHandle,
@@ -407,6 +410,10 @@ impl TwirDesktopApp {
             }
         });
         let main_window_handle = window.window_handle();
+        let main_window_display_id = window.display(cx).map(|d| d.id());
+        let main_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.main_window_display_id = window.display(cx).map(|d| d.id());
+        });
 
         let overlay = OverlayServerHandle::spawn(rt.handle(), audio.clone());
         let output_devices = list_output_devices();
@@ -783,6 +790,8 @@ impl TwirDesktopApp {
             _tray: tray,
             minimize_to_tray_flag,
             history,
+            main_window: main_window_handle,
+            main_window_display_id,
             mini_player_window: None,
             mini_player_tx: tokio::sync::watch::channel(MiniPlayerSnapshot::default()).0,
             overlay,
@@ -909,7 +918,7 @@ impl TwirDesktopApp {
             tr_min_views_input,
             tr_user_max_input,
             tr_user_denied_input,
-            _subscriptions: vec![volume_sub, seek_sub],
+            _subscriptions: vec![volume_sub, seek_sub, main_bounds_sub],
         };
 
         if let Some(url) = app.profile.as_ref().and_then(|p| p.avatar.clone()) {
@@ -1356,6 +1365,7 @@ impl TwirDesktopApp {
                 let _ = api.song_requests_update_position(clamped).await;
             });
         }
+        self.sync_mini_player_state();
         cx.notify();
     }
 
@@ -2472,6 +2482,7 @@ impl TwirDesktopApp {
                 let _ = api.song_requests_set_volume(i64::from(volume)).await;
             });
         }
+        self.sync_mini_player_state();
         cx.notify();
     }
 
@@ -4036,6 +4047,7 @@ impl TwirDesktopApp {
             }
             self.play_video(vid);
         }
+        self.sync_mini_player_state();
         cx.notify();
     }
 
@@ -4130,6 +4142,10 @@ impl TwirDesktopApp {
     }
 
     fn sync_mini_player_state(&self) {
+        let has_track = self
+            .remote_playback
+            .as_ref()
+            .is_some_and(|p| !p.video_id.is_empty());
         let title = self
             .current_title()
             .unwrap_or_else(|| "Nothing playing".to_owned());
@@ -4156,6 +4172,12 @@ impl TwirDesktopApp {
             }
             _ => None,
         };
+        let lyrics_artist = match &self.lyrics_state {
+            LyricsLoadState::Loaded { track, .. } if !track.artist_name.trim().is_empty() => {
+                Some(track.artist_name.clone())
+            }
+            _ => None,
+        };
         let subtitle = self
             .remote_playback
             .as_ref()
@@ -4171,6 +4193,7 @@ impl TwirDesktopApp {
                             format!("Requested by {}", q.ordered_by_display_name)
                         }
                     })
+                    .or_else(|| lyrics_artist.clone())
                     .unwrap_or_else(|| "Fallback playlist".to_owned())
             })
             .unwrap_or_else(|| {
@@ -4185,48 +4208,139 @@ impl TwirDesktopApp {
             title,
             subtitle,
             is_playing: self.is_playing(),
+            has_track,
             volume: self.effective_volume(),
             thumb_image: self.thumb_image.clone(),
+            ambient_color: self.thumb_ambient_color,
             progress_ratio,
+            duration_secs: dur,
             time_label,
             lyric_line,
             ducking_active: self.ducking.state().is_ducking(),
+            is_pinned: self.config.mini_player_pinned,
         });
     }
 
-    pub(crate) fn toggle_mini_player(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.mini_player_window.take()
-            && handle
-                .update(cx, |_, window, _| {
-                    window.remove_window();
-                })
-                .is_ok()
-        {
-            cx.notify();
+    pub(crate) fn persist_mini_player_position(&mut self, pos: (f32, f32)) {
+        if !pos.0.is_finite() || !pos.1.is_finite() {
             return;
         }
+        self.config.mini_player_position = Some(pos);
+        let _ = self.store.save_config(&self.config);
+    }
 
+    pub(crate) fn expand_from_mini_player(
+        &mut self,
+        persist_pos: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pos) = persist_pos {
+            self.persist_mini_player_position(pos);
+        }
+        let mini_handle = self.mini_player_window.take();
+        let main_window = self.main_window;
+        cx.notify();
+        cx.defer(move |cx| {
+            if let Some(handle) = mini_handle {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            let _ = main_window.update(cx, |_, window, cx| {
+                window.activate_window();
+                cx.activate(true);
+            });
+        });
+    }
+
+    pub(crate) fn toggle_mini_player_pin(
+        &mut self,
+        persist_pos: Option<(f32, f32)>,
+        reopen_origin: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.mini_player_pinned = !self.config.mini_player_pinned;
+        if let Some(pos) = persist_pos {
+            self.config.mini_player_position = Some(pos);
+        }
+        let _ = self.store.save_config(&self.config);
         self.sync_mini_player_state();
+
+        let old_handle = self.mini_player_window.take();
+        let weak_app = cx.weak_entity();
+        cx.notify();
+        cx.defer(move |cx| {
+            if let Some(handle) = old_handle {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            let _ = weak_app.update(cx, |this, cx| {
+                this.open_mini_player_window(reopen_origin, cx);
+            });
+        });
+    }
+
+    fn open_mini_player_window(
+        &mut self,
+        override_origin: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_mini_player_state();
+
+        let displays = cx.displays();
+        let all_visible_bounds: Vec<Bounds<Pixels>> =
+            displays.iter().map(|d| d.visible_bounds()).collect();
+        let preferred_display = self
+            .main_window_display_id
+            .and_then(|id| displays.iter().find(|d| d.id() == id).cloned())
+            .or_else(|| cx.primary_display())
+            .or_else(|| displays.first().cloned());
+        let preferred_visible_bounds = preferred_display.as_ref().map(|d| d.visible_bounds());
+
+        let desired_pos = override_origin.or(self.config.mini_player_position);
+        let bounds =
+            resolve_mini_player_bounds(desired_pos, &all_visible_bounds, preferred_visible_bounds);
+
+        let target_display_id = displays
+            .iter()
+            .find(|d| {
+                let b = d.visible_bounds();
+                let cx_pt = f32::from(bounds.origin.x) + MINI_PLAYER_WIDTH * 0.5;
+                let cy_pt = f32::from(bounds.origin.y) + MINI_PLAYER_HEIGHT * 0.5;
+                let left = f32::from(b.origin.x);
+                let top = f32::from(b.origin.y);
+                cx_pt >= left
+                    && cx_pt <= left + f32::from(b.size.width)
+                    && cy_pt >= top
+                    && cy_pt <= top + f32::from(b.size.height)
+            })
+            .or(preferred_display.as_ref())
+            .map(|d| d.id());
+
         let app_entity = cx.entity();
         let snapshot_rx = self.mini_player_tx.subscribe();
-        let bounds = Bounds::centered(
-            None,
-            size(px(MINI_PLAYER_WIDTH), px(MINI_PLAYER_HEIGHT)),
-            cx,
-        );
+        let kind = if self.config.mini_player_pinned {
+            WindowKind::PopUp
+        } else {
+            WindowKind::Normal
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(MINI_PLAYER_WIDTH), px(MINI_PLAYER_HEIGHT))),
             titlebar: None,
-            kind: WindowKind::PopUp,
+            kind,
             is_movable: true,
             is_resizable: false,
+            is_minimizable: false,
+            display_id: target_display_id,
+            window_background: WindowBackgroundAppearance::Transparent,
             app_owns_titlebar_drag: true,
             window_decorations: Some(WindowDecorations::Client),
             ..Default::default()
         };
-        match cx.open_window(options, move |_window, cx| {
-            cx.new(|cx| MiniPlayerView::new(app_entity.clone(), snapshot_rx.clone(), cx))
+        match cx.open_window(options, move |window, cx| {
+            cx.new(|cx| MiniPlayerView::new(app_entity.clone(), snapshot_rx.clone(), window, cx))
         }) {
             Ok(handle) => {
                 self.mini_player_window = Some(handle);
@@ -4236,6 +4350,24 @@ impl TwirDesktopApp {
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn toggle_mini_player(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.mini_player_window.take()
+            && let Ok(persist_pos) = handle.update(cx, |view, window, _| {
+                let pos = view.current_persistable_position(window);
+                window.remove_window();
+                pos
+            })
+        {
+            if let Some(pos) = persist_pos {
+                self.persist_mini_player_position(pos);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.open_mini_player_window(None, cx);
     }
 
     pub(crate) fn toggle_audio_normalize(&mut self, enabled: bool, cx: &mut Context<Self>) {
