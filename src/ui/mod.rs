@@ -4400,7 +4400,7 @@ impl TwirDesktopApp {
         }
         self.cookies_probing = true;
         self.cookies_feedback = Some(InlineFeedback::info(
-            "Testing saved cookies.txt, Zen, and Firefox via native InnerTube…",
+            "Testing saved cookies.txt and installed browsers via native InnerTube…",
         ));
         let cache_dir = self.store.media_cache_dir();
         let cookies_file = self.store.youtube_cookies_path();

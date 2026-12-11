@@ -4,6 +4,8 @@
 //! in safe Rust, decodes H.264 frames via OpenH264, converts YUV420 -> letterboxed 640×360 BGRA
 //! for GPUI and optional JPEG for the OBS Browser Source overlay, paced by the master audio clock.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -12,7 +14,8 @@ use anyhow::{Context as _, Result, bail};
 use gpui_kit::RenderImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, Frame, RgbaImage};
-use openh264::decoder::Decoder;
+use openh264::OpenH264API;
+use openh264::decoder::{Decoder, DecoderConfig, Flush};
 use openh264::formats::YUVSource;
 use smallvec::SmallVec;
 use tokio::sync::{broadcast, watch};
@@ -93,7 +96,11 @@ pub async fn run_h264_video_pipeline(
 
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut decoder = Decoder::new().context("initialize OpenH264 decoder")?;
+        let mut decoder = Decoder::with_api_config(
+            OpenH264API::from_source(),
+            DecoderConfig::new().flush_after_decode(Flush::NoFlush),
+        )
+        .context("initialize OpenH264 decoder")?;
         // Feed SPS/PPS parameter sets first.
         let _ = decoder.decode(&init.sps_pps_annex_b);
 
@@ -101,6 +108,7 @@ pub async fn run_h264_video_pipeline(
         let mut bgra_buf = vec![0u8; (VIDEO_WIDTH as usize) * (VIDEO_HEIGHT as usize) * 4];
         let mut rgb_buf = vec![0u8; (VIDEO_WIDTH as usize) * (VIDEO_HEIGHT as usize) * 3];
         let mut emitted_first = false;
+        let mut pts_heap: BinaryHeap<Reverse<u64>> = BinaryHeap::new();
 
         for seg in &segments[start_idx..] {
             if clock.is_cancelled() {
@@ -140,10 +148,28 @@ pub async fn run_h264_video_pipeline(
                     continue;
                 }
 
-                // Wait until audio clock catches up before presenting this frame.
+                let pts_us = (sample.pts_secs.max(0.0) * 1_000_000.0) as u64;
+                pts_heap.push(Reverse(pts_us));
+
+                let decoded = match decoder.decode(&annex_b) {
+                    Ok(Some(yuv)) => yuv,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        let _ = pts_heap.pop();
+                        tracing::debug!(error = %err, "OpenH264 frame decode skipped");
+                        continue;
+                    }
+                };
+
+                let display_pts_secs = pts_heap
+                    .pop()
+                    .map(|Reverse(us)| us as f64 / 1_000_000.0)
+                    .unwrap_or(sample.pts_secs);
+
+                // Wait until audio clock catches up before presenting this decoded frame.
                 let now_pos = clock.position_secs();
-                if sample.pts_secs > now_pos + 0.005 {
-                    let mut wait_secs = sample.pts_secs - now_pos;
+                if display_pts_secs > now_pos + 0.005 {
+                    let mut wait_secs = display_pts_secs - now_pos;
                     while wait_secs > 0.005 && !clock.is_cancelled() {
                         if clock.is_paused() {
                             std::thread::sleep(Duration::from_millis(25));
@@ -151,25 +177,16 @@ pub async fn run_h264_video_pipeline(
                             let step = wait_secs.min(0.03);
                             std::thread::sleep(Duration::from_secs_f64(step));
                         }
-                        wait_secs = sample.pts_secs - clock.position_secs();
+                        wait_secs = display_pts_secs - clock.position_secs();
                     }
                 }
                 if clock.is_cancelled() {
                     break;
                 }
 
-                let decoded = match decoder.decode(&annex_b) {
-                    Ok(Some(yuv)) => yuv,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        tracing::debug!(error = %err, "OpenH264 frame decode skipped");
-                        continue;
-                    }
-                };
-
                 // Drop late frames before expensive YUV->BGRA conversion (still decoded so H.264
                 // reference frames stay intact!), except always show the very first frame immediately.
-                if emitted_first && clock.position_secs() - sample.pts_secs > MAX_FRAME_LATE_SECS {
+                if emitted_first && clock.position_secs() - display_pts_secs > MAX_FRAME_LATE_SECS {
                     continue;
                 }
                 emitted_first = true;
@@ -646,6 +663,121 @@ mod tests {
         assert_eq!(segs[1].byte_start, 1500);
         assert_eq!(segs[1].byte_end, 2199);
         assert!((segs[1].start_secs - 5.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live diagnostic test on r6L-GUOAhGo"]
+    async fn live_diag_r6l_video_segments() -> Result<()> {
+        let data_dir = directories::ProjectDirs::from("app", "twir", "twir-desktop")
+            .context("project dirs")?
+            .data_local_dir()
+            .join("media_cache");
+        let resolver = crate::innertube::InnerTubeResolver::new(&data_dir);
+        let cfile = data_dir
+            .parent()
+            .unwrap_or(&data_dir)
+            .join("youtube-cookies.txt");
+        let t0 = std::time::Instant::now();
+        let track = resolver
+            .resolve("r6L-GUOAhGo", true, 480, "zen", &cfile)
+            .await?;
+        eprintln!(
+            "Resolved r6L-GUOAhGo in {} ms (source={}, has_video={})",
+            t0.elapsed().as_millis(),
+            track.source,
+            track.video.is_some()
+        );
+        let v = track.video.context("no video resolved")?;
+        eprintln!(
+            "Video init_end={} index_range={:?}",
+            v.init_end, v.index_range
+        );
+        let header = fetch_exact_range(
+            resolver.http(),
+            &v.url,
+            0,
+            v.init_end.max(v.index_range.1),
+            &v.user_agent,
+            v.cookie_header.as_deref(),
+        )
+        .await?;
+        eprintln!("Header bytes: {}", header.len());
+        let init = parse_mp4_init(&header[..=(v.init_end as usize)])?;
+        eprintln!(
+            "Init: timescale={} nal_len={} def_dur={} def_size={} sps_pps_len={}",
+            init.timescale,
+            init.nal_len_size,
+            init.default_sample_duration,
+            init.default_sample_size,
+            init.sps_pps_annex_b.len()
+        );
+        let segs = parse_sidx(
+            &header[(v.index_range.0 as usize)..=(v.index_range.1 as usize)],
+            v.index_range.1 + 1,
+        )?;
+        eprintln!(
+            "Segments: {}, seg0={:?}, seg1={:?}, seg2={:?}",
+            segs.len(),
+            segs.first(),
+            segs.get(1),
+            segs.get(2)
+        );
+        let mut decoder = Decoder::with_api_config(
+            OpenH264API::from_source(),
+            DecoderConfig::new().flush_after_decode(Flush::NoFlush),
+        )?;
+        let r0 = decoder.decode(&init.sps_pps_annex_b);
+        eprintln!(
+            "SPS/PPS decode result: {:?}",
+            r0.as_ref().map(|o| o.is_some())
+        );
+
+        let mut annex_b = Vec::new();
+        for (idx, seg) in segs.iter().take(3).enumerate() {
+            let frag = fetch_exact_range(
+                resolver.http(),
+                &v.url,
+                seg.byte_start,
+                seg.byte_end,
+                &v.user_agent,
+                v.cookie_header.as_deref(),
+            )
+            .await?;
+            let samples = parse_moof_mdat(&frag, &init)?;
+            let mut ok_frames = 0usize;
+            let mut none_frames = 0usize;
+            let mut err_frames = 0usize;
+            let mut first_err: Option<String> = None;
+            for s in &samples {
+                if let Some(raw) = frag.get(s.data_offset..s.data_offset + s.size) {
+                    convert_avcc_to_annex_b(raw, init.nal_len_size, &mut annex_b);
+                    match decoder.decode(&annex_b) {
+                        Ok(Some(_)) => ok_frames += 1,
+                        Ok(None) => none_frames += 1,
+                        Err(e) => {
+                            err_frames += 1;
+                            if first_err.is_none() {
+                                first_err = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "Seg #{idx} ({} bytes): samples={} ok={} none={} err={} first_err={:?} first_pts={:?} last_pts={:?}",
+                frag.len(),
+                samples.len(),
+                ok_frames,
+                none_frames,
+                err_frames,
+                first_err,
+                samples.first().map(|s| s.pts_secs),
+                samples.last().map(|s| s.pts_secs),
+            );
+            assert_eq!(err_frames, 0, "expected zero OpenH264 errors on seg #{idx}");
+            assert!(ok_frames > 0, "expected decoded frames on seg #{idx}");
+        }
         Ok(())
     }
 }

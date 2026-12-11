@@ -616,7 +616,7 @@ impl TwirDesktopApp {
                                                 .text_xs()
                                                 .text_color(theme::ink_muted())
                                                 .child(
-                                                    "Zen & Firefox cookies are read directly in Rust; Chrome/Helium/Brave/Edge/Safari users can paste cookies.txt from clipboard. Cookies stay local (private 0600 file).",
+                                                    "Reads Zen, Firefox, Helium, Chrome, Chromium, Brave, Edge, Vivaldi, and Opera cookies directly in Rust (using your OS keyring). Cookies stay local and are never uploaded.",
                                                 ),
                                         )
                                         .children(
@@ -1036,8 +1036,8 @@ fn render_youtube_cookies_guide(cx: &mut Context<TwirDesktopApp>) -> Div {
         .gap_3()
         .child(step(
             "1",
-            "Zen or Firefox (easiest, 1 click)",
-            "Make sure you are signed in to youtube.com in Zen or Firefox, then click Auto-detect & Test or pick the browser above. Cookies are read directly in Rust even while the browser is open.",
+            "From Browser (easiest, 1 click)",
+            "Make sure you are signed in to youtube.com in Zen, Firefox, Helium, Chrome, Brave, Edge, Vivaldi, or Opera, then click Auto-detect & Test or select your browser above. On Windows Chrome 127+ with App-Bound encryption, use Option 2 below.",
         ))
         .child(
             div()

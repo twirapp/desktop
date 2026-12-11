@@ -1002,7 +1002,13 @@ async fn run_in_process_media_pipeline(
     .and_then(|inner| inner);
 
     if let Some(handle) = video_handle {
-        handle.abort();
+        if audio_res.is_err() || clock.is_cancelled() {
+            handle.abort();
+        } else {
+            // Audio finished buffering the final ~2.7s into rodio; let video keep playing until
+            // the track ends or gets cancelled by skip/stop.
+            let _ = handle.await;
+        }
     }
 
     audio_res.map_err(PipelineError::from)
@@ -1476,7 +1482,7 @@ pub async fn probe_youtube_cookies(
     if notes.is_empty() {
         return Ok(CookieProbeReport {
             working_source: None,
-            summary: "No Zen/Firefox YouTube cookies found. Sign in on youtube.com or use 'Paste cookies from Clipboard' (works for Chrome, Helium, Brave, Edge, Safari).".to_owned(),
+            summary: "No browser YouTube cookies found. Sign in on youtube.com or use 'Paste cookies from Clipboard'.".to_owned(),
         });
     }
 
