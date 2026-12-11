@@ -99,6 +99,7 @@ pub struct InnerTubeResolver {
     http: reqwest::Client,
     ejs: Arc<EjsSolver>,
     visitor_cache: AsyncMutex<Option<CachedVisitor>>,
+    preferred_cookie_profile: AsyncMutex<Option<String>>,
 }
 
 impl InnerTubeResolver {
@@ -113,6 +114,7 @@ impl InnerTubeResolver {
             http,
             ejs,
             visitor_cache: AsyncMutex::new(None),
+            preferred_cookie_profile: AsyncMutex::new(None),
         })
     }
 
@@ -129,19 +131,37 @@ impl InnerTubeResolver {
         cookies_browser: &str,
         cookies_file: &Path,
     ) -> Result<ResolvedTrack> {
-        let cookie_candidates =
-            cookies::load_native_cookie_candidates(cookies_browser, cookies_file);
+        let mut cookie_candidates: Vec<YouTubeCookies> =
+            cookies::load_native_cookie_candidates(cookies_browser, cookies_file)
+                .into_iter()
+                .filter(YouTubeCookies::is_authenticated)
+                .collect();
+
+        // Try the last known working profile first so expired multi-profile browser sessions
+        // (e.g. a logged-out Zen Default profile next to an active Work profile) don't add latency.
+        if let Some(preferred) = self.preferred_cookie_profile.lock().await.clone()
+            && let Some(pos) = cookie_candidates
+                .iter()
+                .position(|j| j.source_label == preferred)
+            && pos > 0
+        {
+            let fav = cookie_candidates.remove(pos);
+            cookie_candidates.insert(0, fav);
+        }
 
         let mut last_err: Option<anyhow::Error> = None;
 
         // 1. Try every authenticated native cookie profile for the selected source (e.g. all
-        //    Zen/Firefox profiles or saved cookies.txt) — works on VPN/bot-checked IPs in ~600 ms.
-        for jar in cookie_candidates.iter().filter(|j| j.is_authenticated()) {
+        //    Zen/Firefox/Chromium profiles or saved cookies.txt) — works on VPN/bot-checked IPs.
+        for jar in &cookie_candidates {
             match self
                 .resolve_web_remix(video_id, need_video, max_video_height, jar)
                 .await
             {
-                Ok(track) => return Ok(track),
+                Ok(track) => {
+                    *self.preferred_cookie_profile.lock().await = Some(jar.source_label.clone());
+                    return Ok(track);
+                }
                 Err(err) => {
                     tracing::debug!(
                         video_id = %video_id,

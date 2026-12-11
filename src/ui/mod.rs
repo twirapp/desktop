@@ -299,6 +299,7 @@ pub struct TwirDesktopApp {
 
     pub(crate) banner_info: Option<String>,
     pub(crate) banner_error: Option<String>,
+    banner_error_is_playback: bool,
     pub(crate) last_synced_video_id: Option<String>,
     pub(crate) last_synced_playing: bool,
     auto_start_attempted: Option<String>,
@@ -714,6 +715,10 @@ impl TwirDesktopApp {
                     if app.audio_snapshot.status == PlaybackStatus::Playing {
                         app.consecutive_playback_failures = 0;
                         app.last_failed_video_id = None;
+                        if app.banner_error_is_playback {
+                            app.banner_error = None;
+                            app.banner_error_is_playback = false;
+                        }
                     }
                     app.discord_status = app.discord.status();
                     app.obs_snapshot = app.obs.snapshot();
@@ -993,6 +998,7 @@ impl TwirDesktopApp {
             whats_new_loading: false,
             banner_info: None,
             banner_error: None,
+            banner_error_is_playback: false,
             last_synced_video_id: None,
             last_synced_playing: false,
             auto_start_attempted: None,
@@ -1182,7 +1188,12 @@ impl TwirDesktopApp {
                         Ok(None) => LyricsLoadState::NotFound { video_id, query },
                         Err(message) => LyricsLoadState::Error { video_id, message },
                     };
+                    self.lyrics_anim_from_idx = None;
+                    self.lyrics_anim_to_idx = None;
+                    self.update_lyrics_animation();
                     self.reconcile_discord_presence();
+                    self.sync_overlay_state();
+                    self.sync_mini_player_state();
                 }
             }
             BgEvent::SyncSnapshot {
@@ -1206,7 +1217,8 @@ impl TwirDesktopApp {
                 }
                 if let Some(err) = error {
                     self.banner_error = Some(err);
-                } else {
+                    self.banner_error_is_playback = false;
+                } else if !self.banner_error_is_playback {
                     self.banner_error = None;
                 }
                 self.ensure_current_thumbnail();
@@ -1676,6 +1688,7 @@ impl TwirDesktopApp {
                 let _ = tx.send(BgEvent::RequestImmediateSync);
             });
             self.banner_info = None;
+            self.banner_error_is_playback = true;
             self.banner_error = Some(match kind {
                 PlaybackFailureKind::YouTubeRateLimited => {
                     "YouTube rate-limited this session. Playback paused to avoid skipping your queue — wait a bit, switch cookies in Settings -> Native Media Engine, or use OBS / Web output.".to_owned()
@@ -1691,6 +1704,7 @@ impl TwirDesktopApp {
         }
 
         self.banner_info = None;
+        self.banner_error_is_playback = true;
         self.banner_error = Some(match kind {
             PlaybackFailureKind::YouTubeRateLimited => reason,
             PlaybackFailureKind::YouTubeBotCheck => format!(
@@ -1748,13 +1762,13 @@ impl TwirDesktopApp {
     }
 
     fn update_lyrics_animation(&mut self) {
-        let next_idx = match &self.lyrics_state {
-            LyricsLoadState::Loaded { track, .. } if track.has_synced() => {
+        let next_idx = self
+            .active_lyrics_track()
+            .filter(|track| track.has_synced())
+            .and_then(|track| {
                 let pos = self.live_playback_position_secs() + self.lyrics_offset_secs;
                 lyrics::active_line_index(&track.synced, pos)
-            }
-            _ => None,
-        };
+            });
         if next_idx != self.lyrics_anim_to_idx {
             self.lyrics_anim_from_idx = self.lyrics_anim_to_idx;
             self.lyrics_anim_to_idx = next_idx;
@@ -1766,10 +1780,15 @@ impl TwirDesktopApp {
         let Some(remote) = &self.remote_playback else {
             self.lyrics_state = LyricsLoadState::Idle;
             self.lyrics_offset_secs = 0.0;
+            self.lyrics_anim_from_idx = None;
+            self.lyrics_anim_to_idx = None;
             return;
         };
         if remote.video_id.is_empty() {
             self.lyrics_state = LyricsLoadState::Idle;
+            self.lyrics_offset_secs = 0.0;
+            self.lyrics_anim_from_idx = None;
+            self.lyrics_anim_to_idx = None;
             return;
         }
 
@@ -1786,6 +1805,8 @@ impl TwirDesktopApp {
 
         let video_id = remote.video_id.clone();
         self.lyrics_offset_secs = 0.0;
+        self.lyrics_anim_from_idx = None;
+        self.lyrics_anim_to_idx = None;
 
         if let Some(cached) = self.lyrics_cache.get(&video_id) {
             self.lyrics_state = match cached.clone() {
@@ -1795,11 +1816,13 @@ impl TwirDesktopApp {
                     query: remote.title.clone(),
                 },
             };
+            self.update_lyrics_animation();
             return;
         }
 
         let query = remote.title.clone();
         if query.trim().is_empty() {
+            self.lyrics_state = LyricsLoadState::Idle;
             return;
         }
         let duration_secs = self
@@ -3799,6 +3822,8 @@ impl TwirDesktopApp {
             {
                 remote.is_playing = true;
             }
+            self.consecutive_playback_failures = 0;
+            self.last_failed_video_id = None;
             self.play_video(vid);
         }
         self.sync_mini_player_state();
@@ -3917,21 +3942,19 @@ impl TwirDesktopApp {
             ),
             _ => String::new(),
         };
-        let lyric_line = match &self.lyrics_state {
-            LyricsLoadState::Loaded { track, .. } if track.has_synced() => {
+        let lyric_line = self
+            .active_lyrics_track()
+            .filter(|track| track.has_synced())
+            .and_then(|track| {
                 crate::lyrics::active_line_index(&track.synced, pos + self.lyrics_offset_secs)
                     .and_then(|idx| track.synced.get(idx))
                     .map(|line| line.text.clone())
                     .filter(|s| !s.trim().is_empty())
-            }
-            _ => None,
-        };
-        let lyrics_artist = match &self.lyrics_state {
-            LyricsLoadState::Loaded { track, .. } if !track.artist_name.trim().is_empty() => {
-                Some(track.artist_name.clone())
-            }
-            _ => None,
-        };
+            });
+        let lyrics_artist = self
+            .active_lyrics_track()
+            .filter(|track| !track.artist_name.trim().is_empty())
+            .map(|track| track.artist_name.clone());
         let subtitle = self
             .remote_playback
             .as_ref()

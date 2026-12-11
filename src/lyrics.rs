@@ -138,6 +138,26 @@ fn strip_noise_brackets(input: &str) -> String {
         "slowed",
         "reverb",
         "bass boosted",
+        "cover",
+        "vocal",
+        "acoustic",
+        "guitar",
+        "piano",
+        "drum",
+        "violin",
+        "karaoke",
+        "instrumental",
+        "remix",
+        "mashup",
+        "bootleg",
+        "nightcore",
+        "unplugged",
+        "кавер",
+        "акустика",
+        "перевод",
+        "amv",
+        "sub esp",
+        "rus sub",
     ];
 
     let mut out = String::with_capacity(input.len());
@@ -287,12 +307,17 @@ pub async fn fetch_lyrics(
     }
 
     // 2. Full-text search via `/api/search?q=...` (also catches swapped artist/track entries).
-    let mut candidates = search_lrclib(&client, &parsed.full_query).await?;
-    if candidates.is_empty() && parsed.artist.is_some() && parsed.track != parsed.full_query {
-        candidates = search_lrclib(&client, &parsed.track).await?;
+    let candidates = search_lrclib(&client, &parsed.full_query).await?;
+    if let Some(best) = pick_best_candidate(candidates, &parsed, duration_secs) {
+        return Ok(Some(best));
     }
 
-    Ok(pick_best_candidate(candidates, duration_secs))
+    if parsed.artist.is_some() && parsed.track != parsed.full_query {
+        let fallback = search_lrclib(&client, &parsed.track).await?;
+        return Ok(pick_best_candidate(fallback, &parsed, duration_secs));
+    }
+
+    Ok(None)
 }
 
 async fn search_lrclib(client: &Client, query: &str) -> Result<Vec<LrcLibItem>, String> {
@@ -312,8 +337,27 @@ async fn search_lrclib(client: &Client, query: &str) -> Result<Vec<LrcLibItem>, 
         .map_err(|err| format!("Invalid LRCLIB response: {err}"))
 }
 
+fn tokenize_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in input.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                current.push(lc);
+            }
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
 fn pick_best_candidate(
     candidates: Vec<LrcLibItem>,
+    query: &ParsedTrackQuery,
     duration_secs: Option<i64>,
 ) -> Option<LyricsTrack> {
     let target_dur = duration_secs.filter(|&d| d > 0).map(|d| d as f64);
@@ -322,10 +366,19 @@ fn pick_best_candidate(
         .into_iter()
         .map(item_to_track)
         .filter(|t| t.has_synced() || t.has_plain() || t.instrumental)
-        .max_by_key(|track| score_candidate(track, target_dur))
+        .filter_map(|track| {
+            let score = score_candidate(&track, query, target_dur)?;
+            Some((score, track))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, track)| track)
 }
 
-fn score_candidate(track: &LyricsTrack, target_dur: Option<f64>) -> i32 {
+fn score_candidate(
+    track: &LyricsTrack,
+    query: &ParsedTrackQuery,
+    target_dur: Option<f64>,
+) -> Option<i32> {
     let mut score = 0;
     if track.has_synced() {
         score += 100;
@@ -335,20 +388,73 @@ fn score_candidate(track: &LyricsTrack, target_dur: Option<f64>) -> i32 {
         score += 10;
     }
 
+    // Validate relevance against `track_name` and `artist_name` only (never `album_name`, so
+    // mis-tagged LRCLIB entries cannot hijack an unrelated song via album full-text hits).
+    let cand_track = tokenize_words(&track.track_name);
+    let cand_artist = tokenize_words(&track.artist_name);
+    let query_track = tokenize_words(&query.track);
+    let query_artist = query
+        .artist
+        .as_deref()
+        .map(tokenize_words)
+        .unwrap_or_default();
+
+    if !query_track.is_empty() {
+        let in_track = query_track
+            .iter()
+            .filter(|w| cand_track.iter().any(|c| c == *w))
+            .count();
+        let in_either = query_track
+            .iter()
+            .filter(|w| cand_track.iter().any(|c| c == *w) || cand_artist.iter().any(|c| c == *w))
+            .count();
+        let min_required = query_track.len().div_ceil(2);
+        if in_either < min_required {
+            return None;
+        }
+        if in_track == query_track.len() {
+            score += 45;
+        } else if in_track >= min_required {
+            score += 20;
+        }
+    }
+
+    if !query_artist.is_empty() {
+        let artist_matches = query_artist
+            .iter()
+            .filter(|w| cand_artist.iter().any(|c| c == *w) || cand_track.iter().any(|c| c == *w))
+            .count();
+        if artist_matches == 0 && query_track.len() <= 1 {
+            return None;
+        }
+        if artist_matches == query_artist.len() {
+            score += 35;
+        } else if artist_matches > 0 {
+            score += 15;
+        } else {
+            score -= 25;
+        }
+    }
+
     if let (Some(target), Some(actual)) = (target_dur, track.duration_secs) {
         let diff = (target - actual).abs();
+        if diff > 90.0 {
+            return None;
+        }
         if diff <= 4.0 {
             score += 50;
         } else if diff <= 12.0 {
             score += 30;
         } else if diff <= 25.0 {
             score += 10;
+        } else if diff <= 45.0 {
+            score -= 15;
         } else {
-            score -= 20;
+            score -= 50;
         }
     }
 
-    score
+    Some(score)
 }
 
 fn item_to_track(item: LrcLibItem) -> LyricsTrack {
@@ -396,6 +502,51 @@ mod tests {
         );
         assert_eq!(parsed_en.artist.as_deref(), Some("Daft Punk"));
         assert_eq!(parsed_en.track, "Instant Crush");
+
+        let parsed_cover =
+            parse_youtube_title("Linkin Park - The Emptiness Machine (MAPHRA Vocal Cover)");
+        assert_eq!(parsed_cover.artist.as_deref(), Some("Linkin Park"));
+        assert_eq!(parsed_cover.track, "The Emptiness Machine");
+        assert_eq!(parsed_cover.full_query, "Linkin Park The Emptiness Machine");
+    }
+
+    #[test]
+    fn rejects_unrelated_album_match_and_picks_real_track() {
+        let query = parse_youtube_title("Linkin Park - The Emptiness Machine (MAPHRA Vocal Cover)");
+        let wrong_album_hit = LrcLibItem {
+            track_name: "Bring Me The Horizon - Doomed (MAPHRA Vocal Cover)".to_owned(),
+            artist_name: "MAPHRA".to_owned(),
+            album_name: Some("Linkin Park - The Emptiness Machine (MAPHRA Cover)".to_owned()),
+            duration: Some(266.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:13.00] Cut off my wings and come lock me up".to_owned()),
+        };
+        assert!(pick_best_candidate(vec![wrong_album_hit], &query, Some(192)).is_none());
+
+        let right_hit = LrcLibItem {
+            track_name: "The Emptiness Machine".to_owned(),
+            artist_name: "Linkin Park".to_owned(),
+            album_name: Some("From Zero".to_owned()),
+            duration: Some(190.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:05.48] Your blades are sharpened with precision".to_owned()),
+        };
+        let wrong_album_hit_2 = LrcLibItem {
+            track_name: "Bring Me The Horizon - Doomed (MAPHRA Vocal Cover)".to_owned(),
+            artist_name: "MAPHRA".to_owned(),
+            album_name: Some("Linkin Park - The Emptiness Machine (MAPHRA Cover)".to_owned()),
+            duration: Some(266.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:13.00] Cut off my wings and come lock me up".to_owned()),
+        };
+        let picked = pick_best_candidate(vec![wrong_album_hit_2, right_hit], &query, Some(192));
+        assert_eq!(
+            picked.as_ref().map(|t| t.track_name.as_str()),
+            Some("The Emptiness Machine")
+        );
     }
 
     #[test]

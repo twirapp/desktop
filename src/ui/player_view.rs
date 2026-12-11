@@ -603,7 +603,7 @@ impl TwirDesktopApp {
                 )
                 .into_any_element()
         } else {
-            let status_msg = match &self.lyrics_state {
+            let status_msg = match self.current_lyrics_state() {
                 LyricsLoadState::Loading { .. } => "Loading synced lyrics…",
                 LyricsLoadState::Loaded { .. } => "Plain lyrics available — open full view",
                 LyricsLoadState::NotFound { .. } => "No synced lyrics for this track",

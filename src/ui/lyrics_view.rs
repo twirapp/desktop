@@ -37,6 +37,38 @@ pub enum LyricsLoadState {
 }
 
 impl TwirDesktopApp {
+    /// Returns the loaded lyrics track only if it matches the currently playing `video_id`.
+    pub(crate) fn active_lyrics_track(&self) -> Option<&LyricsTrack> {
+        match self.current_lyrics_state() {
+            LyricsLoadState::Loaded { track, .. } => Some(track),
+            _ => None,
+        }
+    }
+
+    /// Returns the lyrics load state if it belongs to the currently playing `video_id`.
+    pub(crate) fn current_lyrics_state(&self) -> &LyricsLoadState {
+        let Some(current_vid) = self
+            .remote_playback
+            .as_ref()
+            .map(|p| p.video_id.as_str())
+            .filter(|id| !id.is_empty())
+        else {
+            return &LyricsLoadState::Idle;
+        };
+        let matches = match &self.lyrics_state {
+            LyricsLoadState::Loading { video_id }
+            | LyricsLoadState::Loaded { video_id, .. }
+            | LyricsLoadState::NotFound { video_id, .. }
+            | LyricsLoadState::Error { video_id, .. } => video_id == current_vid,
+            LyricsLoadState::Idle => true,
+        };
+        if matches {
+            &self.lyrics_state
+        } else {
+            &LyricsLoadState::Idle
+        }
+    }
+
     /// Returns the currently active and next synced lyric lines (for both Cinema Mode & OBS overlay).
     pub(crate) fn current_synced_lyric_pair(&self) -> (Option<String>, Option<String>) {
         let (_, active, next) = self.current_synced_lyric_triplet();
@@ -47,7 +79,7 @@ impl TwirDesktopApp {
     pub(crate) fn current_synced_lyric_triplet(
         &self,
     ) -> (Option<String>, Option<String>, Option<String>) {
-        let LyricsLoadState::Loaded { track, .. } = &self.lyrics_state else {
+        let Some(track) = self.active_lyrics_track() else {
             return (None, None, None);
         };
         if !track.has_synced() {
@@ -69,12 +101,25 @@ impl TwirDesktopApp {
     }
 
     pub(crate) fn live_playback_position_secs(&self) -> f64 {
+        let current_vid = self
+            .remote_playback
+            .as_ref()
+            .map(|p| p.video_id.as_str())
+            .filter(|id| !id.is_empty());
+        let audio_matches_current =
+            current_vid.is_some() && self.audio_snapshot.video_id.as_deref() == current_vid;
+
         if self.has_desktop_playback_lease() && self.config.local_audio_enabled {
-            // Never fake-advance the seek bar while local audio is loading or failed.
-            return self.audio_snapshot.position_secs.max(0.0);
+            // Never fake-advance or leak the previous track's position while switching/loading.
+            return if audio_matches_current {
+                self.audio_snapshot.position_secs.max(0.0)
+            } else {
+                0.0
+            };
         }
-        if self.audio_snapshot.status == PlaybackStatus::Playing
-            || self.audio_snapshot.status == PlaybackStatus::Paused
+        if audio_matches_current
+            && (self.audio_snapshot.status == PlaybackStatus::Playing
+                || self.audio_snapshot.status == PlaybackStatus::Paused)
         {
             self.audio_snapshot.position_secs
         } else if let Some(remote) = &self.remote_playback {
@@ -101,36 +146,36 @@ impl TwirDesktopApp {
         let current_queue_item =
             current.and_then(|p| self.queue.iter().find(|item| item.id == p.video_id));
 
-        let fallback_title = current
+        let display_title = current
             .map(|p| p.title.clone())
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "Nothing playing".to_owned());
 
-        let (display_title, display_artist) = match &self.lyrics_state {
-            LyricsLoadState::Loaded { track, .. }
-                if !track.track_name.is_empty() && !track.artist_name.is_empty() =>
+        let display_artist = if let Some(item) = current_queue_item {
+            let req = if item.ordered_by_display_name.is_empty() {
+                &item.ordered_by_name
+            } else {
+                &item.ordered_by_display_name
+            };
+            match self
+                .active_lyrics_track()
+                .filter(|t| !t.artist_name.trim().is_empty())
             {
-                let sub = match &track.album_name {
-                    Some(album) => format!("{} · {}", track.artist_name, album),
-                    None => track.artist_name.clone(),
-                };
-                (track.track_name.clone(), sub)
+                Some(track) => format!("{} · Requested by {req}", track.artist_name),
+                None => format!("Requested by {req}"),
             }
-            _ => {
-                let sub = if let Some(item) = current_queue_item {
-                    let req = if item.ordered_by_display_name.is_empty() {
-                        &item.ordered_by_name
-                    } else {
-                        &item.ordered_by_display_name
-                    };
-                    format!("Requested by {req}")
-                } else if current.is_some() {
-                    "Twir Song Requests".to_owned()
-                } else {
-                    "Start a song to see live synced lyrics".to_owned()
-                };
-                (fallback_title, sub)
+        } else if let Some(track) = self
+            .active_lyrics_track()
+            .filter(|t| !t.artist_name.trim().is_empty())
+        {
+            match &track.album_name {
+                Some(album) => format!("{} · {}", track.artist_name, album),
+                None => track.artist_name.clone(),
             }
+        } else if current.is_some() {
+            "Twir Song Requests".to_owned()
+        } else {
+            "Start a song to see live synced lyrics".to_owned()
         };
 
         let ambient = self
@@ -140,7 +185,8 @@ impl TwirDesktopApp {
         deep.l = (deep.l * 0.45).clamp(0.06, 0.11);
         deep.s = (deep.s * 0.65).clamp(0.04, 0.22);
 
-        let status_label = match &self.lyrics_state {
+        let lyrics_state = self.current_lyrics_state();
+        let status_label = match lyrics_state {
             LyricsLoadState::Idle => "Lyrics",
             LyricsLoadState::Loading { .. } => "Searching LRCLIB...",
             LyricsLoadState::Loaded { track, .. } if track.has_synced() => "Synced · LRCLIB",
@@ -150,10 +196,9 @@ impl TwirDesktopApp {
             LyricsLoadState::Error { .. } => "Lyrics lookup error",
         };
 
-        let show_offset_controls = matches!(
-            &self.lyrics_state,
-            LyricsLoadState::Loaded { track, .. } if track.has_synced()
-        );
+        let show_offset_controls = self
+            .active_lyrics_track()
+            .is_some_and(LyricsTrack::has_synced);
         let offset_label = if self.lyrics_offset_secs.abs() < 0.05 {
             "0.0s".to_owned()
         } else {
@@ -766,7 +811,7 @@ impl TwirDesktopApp {
             .justify_center()
             .overflow_hidden();
 
-        match &self.lyrics_state {
+        match self.current_lyrics_state() {
             LyricsLoadState::Idle => wrap.child(
                 div()
                     .flex()

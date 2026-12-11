@@ -504,6 +504,19 @@ fn strip_chromium_domain_hash(host_key: &str, plain: &[u8]) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn lookup_linux_secret_service_passwords(browser: &str) -> Vec<Vec<u8>> {
+    let browser = browser.to_owned();
+    // `zbus::blocking` starts its own internal Tokio runtime, which panics if invoked directly
+    // on a Tokio worker thread. Run it on a fresh OS thread so callers can be sync or async.
+    std::thread::Builder::new()
+        .name("twir-keyring".to_owned())
+        .spawn(move || lookup_linux_secret_service_passwords_inner(&browser))
+        .ok()
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_linux_secret_service_passwords_inner(browser: &str) -> Vec<Vec<u8>> {
     let app_names: &[&str] = match browser {
         "helium" => &["helium", "chromium"],
         "chrome" => &["chrome"],
