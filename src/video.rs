@@ -236,7 +236,7 @@ pub async fn run_h264_video_pipeline(
                 broadcast_overlay_jpeg(&bgra_buf, &mut rgb_buf, &overlay_frame_tx, &latest_jpeg_tx);
             }
         }
-        if !render_ui_video.load(Ordering::Relaxed) || is_stopped(&clock, &video_cancelled) {
+        if !render_ui_video.load(Ordering::Relaxed) {
             let _ = video_frame_tx.send(None);
         }
         Ok(())

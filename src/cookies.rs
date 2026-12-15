@@ -72,16 +72,42 @@ impl YouTubeCookies {
     /// Computes YouTube's `SAPISIDHASH` / `SAPISID1PHASH` / `SAPISID3PHASH` authorization header
     /// for `origin` (matching what `www.youtube.com` and `music.youtube.com` expect).
     pub fn sapisidhash(&self, origin: &str) -> Option<String> {
+        self.sapisidhash_with_session(origin, None)
+    }
+
+    /// Computes YouTube's `SAPISIDHASH` / `SAPISID1PHASH` / `SAPISID3PHASH` authorization header
+    /// for `origin`, optionally binding `user_session_id` (`_u` suffix, matching `yt-dlp`).
+    pub fn sapisidhash_with_session(
+        &self,
+        origin: &str,
+        user_session_id: Option<&str>,
+    ) -> Option<String> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        self.sapisidhash_at(origin, user_session_id, ts)
+    }
+
+    fn sapisidhash_at(
+        &self,
+        origin: &str,
+        user_session_id: Option<&str>,
+        ts: u64,
+    ) -> Option<String> {
+        let usid = user_session_id.map(str::trim).filter(|s| !s.is_empty());
         let compute = |secret: &str| -> String {
-            let input = format!("{ts} {secret} {origin}");
+            let input = match usid {
+                Some(u) => format!("{u} {ts} {secret} {origin}"),
+                None => format!("{ts} {secret} {origin}"),
+            };
             let mut hasher = Sha1::new();
             hasher.update(input.as_bytes());
             let digest = hasher.finalize();
-            format!("{ts}_{}", encode_hex(&digest))
+            match usid {
+                Some(_) => format!("{ts}_{}_u", encode_hex(&digest)),
+                None => format!("{ts}_{}", encode_hex(&digest)),
+            }
         };
 
         let mut parts = Vec::with_capacity(3);
@@ -892,6 +918,22 @@ mod tests {
         let parts: Vec<&str> = auth.trim_start_matches("SAPISIDHASH ").split('_').collect();
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[1].len(), 40);
+
+        let auth_u = jar
+            .sapisidhash_at(
+                "https://www.youtube.com",
+                Some("user_sess_42"),
+                1_700_000_000,
+            )
+            .context("expected SAPISIDHASH with user session")?;
+        let parts_u: Vec<&str> = auth_u
+            .trim_start_matches("SAPISIDHASH ")
+            .split('_')
+            .collect();
+        assert_eq!(parts_u.len(), 3);
+        assert_eq!(parts_u[0], "1700000000");
+        assert_eq!(parts_u[1].len(), 40);
+        assert_eq!(parts_u[2], "u");
         Ok(())
     }
 

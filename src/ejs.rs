@@ -90,11 +90,15 @@ impl EjsSolver {
             }
         }
 
-        let (player_id, js_url) = self.discover_player_js_url().await?;
-        let disk_path = self.cache_dir.join(format!("{player_id}.json"));
+        let (player_id, discovered_js_url) = self.discover_player_js_url().await?;
+        let tcl_url = format!(
+            "https://www.youtube.com/s/player/{player_id}/player_ias_tcl.vflset/en_US/base.js"
+        );
+        let cache_key = format!("{player_id}-ias-tcl");
+        let disk_path = self.cache_dir.join(format!("{cache_key}.json"));
         if let Ok(raw) = std::fs::read_to_string(&disk_path)
             && let Ok(cached) = serde_json::from_str::<PreparedPlayer>(&raw)
-            && cached.player_id == player_id
+            && cached.player_id == cache_key
             && !cached.preprocessed_player.is_empty()
         {
             let mut guard = self.player_cache.lock().await;
@@ -105,27 +109,41 @@ impl EjsSolver {
             return Ok(cached);
         }
 
-        tracing::info!(player_id = %player_id, "downloading and preprocessing YouTube player JS");
-        let raw_js = self
+        tracing::info!(player_id = %player_id, "downloading and preprocessing YouTube player JS (ias_tcl)");
+        let raw_js = match self
             .http
-            .get(&js_url)
+            .get(&tcl_url)
             .header("User-Agent", WEB_UA)
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .context("download YouTube base.js")?
-            .error_for_status()
-            .context("YouTube base.js HTTP error")?
-            .text()
-            .await
-            .context("read YouTube base.js body")?;
+            .and_then(reqwest::Response::error_for_status)
+        {
+            Ok(resp) => resp
+                .text()
+                .await
+                .context("read YouTube player_ias_tcl base.js body")?,
+            Err(_) => self
+                .http
+                .get(&discovered_js_url)
+                .header("User-Agent", WEB_UA)
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+                .context("download YouTube base.js")?
+                .error_for_status()
+                .context("YouTube base.js HTTP error")?
+                .text()
+                .await
+                .context("read YouTube base.js body")?,
+        };
 
         let sts = extract_signature_timestamp(&raw_js)
             .context("could not find signatureTimestamp in YouTube player JS")?;
 
         let preprocessed_player = self.preprocess_player_js(raw_js).await?;
         let prepared = PreparedPlayer {
-            player_id: player_id.clone(),
+            player_id: cache_key.clone(),
             sts,
             preprocessed_player,
         };
@@ -133,7 +151,7 @@ impl EjsSolver {
         let _ = std::fs::create_dir_all(&self.cache_dir);
         if let Ok(json) = serde_json::to_string(&prepared) {
             let _ = std::fs::write(&disk_path, json);
-            prune_old_player_caches(&self.cache_dir, &player_id);
+            prune_old_player_caches(&self.cache_dir, &cache_key);
         }
 
         let mut guard = self.player_cache.lock().await;

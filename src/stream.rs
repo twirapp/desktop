@@ -202,6 +202,10 @@ impl HttpRangeReader {
                             last_err = Some(anyhow::anyhow!(
                                 "HTTP {status} fetching range {start}-{end}"
                             ));
+                            if code == 403 && start == 0 && is_googlevideo && attempt < 2 {
+                                sleep_unless_cancelled(&cancelled, 1_500).await;
+                                continue;
+                            }
                             if matches!(code, 403 | 404 | 410 | 416) {
                                 break;
                             }
@@ -392,6 +396,10 @@ pub async fn fetch_exact_range(
                     last_err = Some(anyhow::anyhow!(
                         "HTTP {status} fetching range {start}-{end}"
                     ));
+                    if code == 403 && start == 0 && is_googlevideo && attempt < 2 {
+                        sleep_unless_cancelled(cancelled, 1_500).await;
+                        continue;
+                    }
                     if matches!(code, 403 | 404 | 410 | 416) {
                         break;
                     }

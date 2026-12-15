@@ -841,6 +841,7 @@ async fn run_control_loop(
                         }
                     };
 
+                    let track_source = track.source;
                     if let Err(err) = run_in_process_media_pipeline(
                         resolver_c.http().clone(),
                         &video_id,
@@ -848,16 +849,91 @@ async fn run_control_loop(
                         start_position_secs,
                         vol_f32,
                         normalize_now,
-                        render_ui_video_c,
-                        clock,
-                        video_slot_c,
-                        audio_tx_c,
-                        frame_tx_c,
-                        overlay_tx_c,
-                        latest_jpeg_c,
+                        Arc::clone(&render_ui_video_c),
+                        Arc::clone(&clock),
+                        Arc::clone(&video_slot_c),
+                        audio_tx_c.clone(),
+                        frame_tx_c.clone(),
+                        overlay_tx_c.clone(),
+                        latest_jpeg_c.clone(),
                     )
                     .await
                     {
+                        // If a VISIONOS (or cached) stream hits HTTP 403 mid-track, recover once
+                        // via TVHTML5 from the live playback position instead of skipping the song.
+                        if !clock.is_cancelled()
+                            && err.message.contains("HTTP 403")
+                            && track_source == "InnerTube visionOS"
+                        {
+                            let resume_pos = clock.position_secs().max(start_position_secs);
+                            tracing::warn!(
+                                video_id = %video_id,
+                                resume_pos = resume_pos,
+                                error = %err.message,
+                                "mid-track HTTP 403 on VISIONOS; recovering via TVHTML5"
+                            );
+                            if let Ok(mut map) = cache_c.lock() {
+                                map.remove(&video_id);
+                            }
+                            match resolver_c
+                                .resolve_without_visionos(
+                                    &video_id,
+                                    need_video,
+                                    MAX_VIDEO_HEIGHT,
+                                    &cookies_c,
+                                    &cfile_c,
+                                )
+                                .await
+                            {
+                                Ok(fallback_track) => {
+                                    if !clock.is_cancelled() {
+                                        if let Ok(mut map) = cache_c.lock() {
+                                            map.insert(
+                                                video_id.clone(),
+                                                (fallback_track.clone(), Instant::now()),
+                                            );
+                                        }
+                                        if let Ok(mut guard) = active_resolved_c.lock() {
+                                            *guard =
+                                                Some((video_id.clone(), fallback_track.clone()));
+                                        }
+                                        snap_tx_c.send_modify(|snap| {
+                                            snap.engine_source =
+                                                Some(fallback_track.source.to_owned());
+                                        });
+                                        if let Err(err2) = run_in_process_media_pipeline(
+                                            resolver_c.http().clone(),
+                                            &video_id,
+                                            fallback_track,
+                                            resume_pos,
+                                            vol_f32,
+                                            normalize_now,
+                                            render_ui_video_c,
+                                            clock,
+                                            video_slot_c,
+                                            audio_tx_c,
+                                            frame_tx_c,
+                                            overlay_tx_c,
+                                            latest_jpeg_c,
+                                        )
+                                        .await
+                                        {
+                                            record_pipeline_failure(
+                                                &backoff_c, &snap_tx_c, &ev_tx_c, video_id, err2,
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
+                                Err(fallback_err) => {
+                                    tracing::warn!(
+                                        video_id = %video_id,
+                                        error = %fallback_err,
+                                        "TVHTML5 mid-track 403 recovery failed"
+                                    );
+                                }
+                            }
+                        }
                         record_pipeline_failure(&backoff_c, &snap_tx_c, &ev_tx_c, video_id, err);
                     }
                 }));
@@ -1068,6 +1144,19 @@ async fn run_control_loop(
                                     if let Ok(mut guard) = active_resolved_c.lock() {
                                         *guard = Some((vid.clone(), resolved.clone()));
                                     }
+                                    if let Some(ready_at) = resolved.available_at {
+                                        wait_until_stream_ready(
+                                            ready_at,
+                                            &clock,
+                                            Some(&v_cancel_task),
+                                        )
+                                        .await;
+                                        if clock.is_cancelled()
+                                            || v_cancel_task.load(Ordering::Relaxed)
+                                        {
+                                            return;
+                                        }
+                                    }
                                     if let Some(vid_stream) = resolved.video {
                                         let pos = clock.position_secs();
                                         if let Err(err) = video::run_h264_video_pipeline(
@@ -1150,6 +1239,33 @@ fn record_pipeline_failure(
     });
 }
 
+async fn wait_until_stream_ready(
+    ready_at: Instant,
+    clock: &PlaybackClock,
+    video_cancelled: Option<&AtomicBool>,
+) {
+    let remaining = ready_at.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return;
+    }
+    tracing::debug!(
+        wait_ms = remaining.as_millis() as u64,
+        "waiting for YouTube TVHTML5 pre-roll ad lock to clear"
+    );
+    while Instant::now() < ready_at {
+        if clock.is_cancelled() || video_cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return;
+        }
+        let step = ready_at
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        if step.is_zero() {
+            break;
+        }
+        tokio::time::sleep(step).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_in_process_media_pipeline(
     http: reqwest::Client,
@@ -1166,6 +1282,13 @@ async fn run_in_process_media_pipeline(
     overlay_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
     latest_jpeg_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
 ) -> std::result::Result<(), PipelineError> {
+    if let Some(ready_at) = track.available_at {
+        wait_until_stream_ready(ready_at, &clock, None).await;
+        if clock.is_cancelled() {
+            return Ok(());
+        }
+    }
+
     let want_video =
         render_ui_video.load(Ordering::Relaxed) || overlay_frame_tx.receiver_count() > 0;
     if want_video
@@ -1575,8 +1698,8 @@ fn run_audio_thread(
                 close_audio(&mut player, &mut output_sink, &mut active_clock);
                 active_video_id = None;
                 paused = false;
-                let _ = video_frame_tx.send(None);
                 if clear_snapshot {
+                    let _ = video_frame_tx.send(None);
                     snapshot_tx.send_modify(|snap| {
                         snap.video_id = None;
                         snap.status = PlaybackStatus::Idle;
