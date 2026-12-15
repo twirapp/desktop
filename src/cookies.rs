@@ -69,19 +69,42 @@ impl YouTubeCookies {
             .join("; ")
     }
 
-    /// Computes YouTube's `SAPISIDHASH <unix_ts>_<sha1>` authorization header for `origin`.
+    /// Computes YouTube's `SAPISIDHASH` / `SAPISID1PHASH` / `SAPISID3PHASH` authorization header
+    /// for `origin` (matching what `www.youtube.com` and `music.youtube.com` expect).
     pub fn sapisidhash(&self, origin: &str) -> Option<String> {
-        let sapisid = self.sapisid()?;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let input = format!("{ts} {sapisid} {origin}");
-        let mut hasher = Sha1::new();
-        hasher.update(input.as_bytes());
-        let digest = hasher.finalize();
-        let hex = encode_hex(&digest);
-        Some(format!("SAPISIDHASH {ts}_{hex}"))
+        let compute = |secret: &str| -> String {
+            let input = format!("{ts} {secret} {origin}");
+            let mut hasher = Sha1::new();
+            hasher.update(input.as_bytes());
+            let digest = hasher.finalize();
+            format!("{ts}_{}", encode_hex(&digest))
+        };
+
+        let mut parts = Vec::with_capacity(3);
+        if let Some(s) = self.sapisid() {
+            parts.push(format!("SAPISIDHASH {}", compute(s)));
+        }
+        if let Some(s) = self
+            .cookies
+            .get("__Secure-1PAPISID")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("SAPISID1PHASH {}", compute(s)));
+        }
+        if let Some(s) = self
+            .cookies
+            .get("__Secure-3PAPISID")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("SAPISID3PHASH {}", compute(s)));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 }
 

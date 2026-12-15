@@ -107,6 +107,12 @@ pub struct LaunchOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceDropdownHost {
+    Stage,
+    SettingsModal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToastTone {
     Info,
     Success,
@@ -230,6 +236,8 @@ pub struct TwirDesktopApp {
     pub(crate) obs_snapshot: ObsSnapshot,
     pub(crate) system_now_playing: SystemNowPlayingService,
     pub(crate) system_media_track: Option<SystemNowPlayingTrack>,
+    external_media_was_playing: bool,
+    external_media_resume_after: Option<Instant>,
     os_media: OsMediaControlsService,
     _tray: TrayService,
     minimize_to_tray_flag: Arc<AtomicBool>,
@@ -286,7 +294,7 @@ pub struct TwirDesktopApp {
     pub(crate) lyrics_anim_started_at: Instant,
     lyrics_cache: HashMap<String, Option<LyricsTrack>>,
     pub(crate) output_devices: Vec<String>,
-    pub(crate) device_dropdown_open: bool,
+    pub(crate) open_device_dropdown: Option<DeviceDropdownHost>,
     pub(crate) seek_dragging_ratio: Option<f32>,
     last_seek_slider_val: i32,
     ignore_seek_events: bool,
@@ -486,7 +494,7 @@ impl TwirDesktopApp {
         );
         let obs_snapshot = obs.snapshot();
         let system_now_playing =
-            SystemNowPlayingService::spawn(rt.handle(), config.system_now_playing_enabled);
+            SystemNowPlayingService::spawn(rt.handle(), config.needs_system_media_listener());
         let system_media_track = system_now_playing.current();
         let (os_media, mut os_media_rx) =
             OsMediaControlsService::start(extract_platform_hwnd(window));
@@ -793,6 +801,7 @@ impl TwirDesktopApp {
                         app.system_media_track = next_sys_track;
                         app.reconcile_discord_presence();
                     }
+                    app.reconcile_external_media_handoff();
                     app.sync_os_media_controls();
                     app.sync_mini_player_state();
                     app.sync_quick_actions_popup_state();
@@ -970,6 +979,8 @@ impl TwirDesktopApp {
             obs_snapshot,
             system_now_playing,
             system_media_track,
+            external_media_was_playing: false,
+            external_media_resume_after: None,
             os_media,
             _tray: tray,
             minimize_to_tray_flag,
@@ -1025,7 +1036,7 @@ impl TwirDesktopApp {
             lyrics_anim_started_at: Instant::now() - LYRICS_ANIM_DURATION,
             lyrics_cache: HashMap::new(),
             output_devices,
-            device_dropdown_open: false,
+            open_device_dropdown: None,
             seek_dragging_ratio: None,
             last_seek_slider_val: 0,
             ignore_seek_events: false,
@@ -1627,16 +1638,22 @@ impl TwirDesktopApp {
         cx.notify();
     }
 
-    pub(crate) fn toggle_device_dropdown(&mut self, cx: &mut Context<Self>) {
-        self.device_dropdown_open = !self.device_dropdown_open;
-        if self.device_dropdown_open {
+    pub(crate) fn toggle_device_dropdown(
+        &mut self,
+        host: DeviceDropdownHost,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_device_dropdown == Some(host) {
+            self.open_device_dropdown = None;
+        } else {
+            self.open_device_dropdown = Some(host);
             self.output_devices = list_output_devices();
         }
         cx.notify();
     }
 
     pub(crate) fn select_output_device(&mut self, device: Option<String>, cx: &mut Context<Self>) {
-        self.device_dropdown_open = false;
+        self.open_device_dropdown = None;
         if self.config.audio_output_device == device {
             cx.notify();
             return;
@@ -3980,7 +3997,10 @@ impl Render for TwirDesktopApp {
                         this.open_settings_modal(this.settings_category, cx);
                     }
                 } else if k == "escape" {
-                    if this.settings_modal_open {
+                    if this.open_device_dropdown.is_some() {
+                        this.open_device_dropdown = None;
+                        cx.notify();
+                    } else if this.settings_modal_open {
                         this.close_settings_modal(cx);
                     } else if this.whats_new_open {
                         this.dismiss_whats_new_modal(cx);
@@ -4529,12 +4549,14 @@ impl TwirDesktopApp {
         category: SettingsCategory,
         cx: &mut Context<Self>,
     ) {
+        self.open_device_dropdown = None;
         self.settings_category = category;
         self.settings_modal_open = true;
         cx.notify();
     }
 
     pub(crate) fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.open_device_dropdown = None;
         self.settings_modal_open = false;
         cx.notify();
     }
@@ -5162,12 +5184,114 @@ impl TwirDesktopApp {
     pub(crate) fn toggle_system_now_playing(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.system_now_playing_enabled = enabled;
         let _ = self.store.save_config(&self.config);
-        self.system_now_playing.set_enabled(enabled);
-        if !enabled {
+        let listener_needed = self.config.needs_system_media_listener();
+        self.system_now_playing.set_enabled(listener_needed);
+        if !listener_needed {
             self.system_media_track = None;
         }
         self.reconcile_discord_presence();
         cx.notify();
+    }
+
+    pub(crate) fn toggle_pause_external_media_on_play(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.pause_external_media_on_play = enabled;
+        let _ = self.store.save_config(&self.config);
+        let listener_needed = self.config.needs_system_media_listener();
+        self.system_now_playing.set_enabled(listener_needed);
+        if !listener_needed {
+            self.system_media_track = None;
+        }
+        if !enabled {
+            self.external_media_resume_after = None;
+            self.system_now_playing.clear_tracked_paused();
+        } else if self.external_media_was_playing {
+            self.system_now_playing.pause_active_external();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_resume_external_media_on_pause(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.resume_external_media_on_pause = enabled;
+        let _ = self.store.save_config(&self.config);
+        let listener_needed = self.config.needs_system_media_listener();
+        self.system_now_playing.set_enabled(listener_needed);
+        if !listener_needed {
+            self.system_media_track = None;
+        }
+        if !enabled {
+            self.external_media_resume_after = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_external_media_player(
+        &mut self,
+        player_id: String,
+        currently_playing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.external_media_resume_after = None;
+        self.system_now_playing
+            .toggle_player(player_id, currently_playing);
+        cx.notify();
+    }
+
+    /// Coordinates automatic pause-on-play and resume-on-pause with external OS media players
+    /// while debouncing brief track-to-track transitions so external audio never blips between songs.
+    fn reconcile_external_media_handoff(&mut self) {
+        let holds_desktop =
+            self.signed_in && self.config.local_audio_enabled && self.has_desktop_playback_lease();
+        let is_playing = holds_desktop
+            && (self.audio_snapshot.status == PlaybackStatus::Playing
+                || self.remote_playback.as_ref().is_some_and(|r| r.is_playing));
+        let is_loading =
+            holds_desktop && matches!(self.audio_snapshot.status, PlaybackStatus::Loading(_));
+        let explicitly_paused = holds_desktop
+            && (self.audio_snapshot.status == PlaybackStatus::Paused
+                || self.remote_playback.as_ref().is_some_and(|r| !r.is_playing));
+
+        if is_playing || is_loading {
+            self.external_media_resume_after = None;
+            if !self.external_media_was_playing {
+                self.external_media_was_playing = true;
+                if self.config.pause_external_media_on_play {
+                    self.system_now_playing.pause_active_external();
+                }
+            }
+            return;
+        }
+
+        if self.external_media_was_playing {
+            self.external_media_was_playing = false;
+            if self.config.resume_external_media_on_pause {
+                if explicitly_paused {
+                    self.external_media_resume_after = None;
+                    self.system_now_playing.resume_twir_paused();
+                } else {
+                    // Track finished / went idle: wait briefly in case the next queued song starts
+                    // loading right away, preventing a 1-second blip from Spotify between requests.
+                    self.external_media_resume_after =
+                        Some(Instant::now() + Duration::from_millis(1_500));
+                }
+            }
+        }
+
+        if let Some(deadline) = self.external_media_resume_after
+            && Instant::now() >= deadline
+        {
+            self.external_media_resume_after = None;
+            if self.config.resume_external_media_on_pause {
+                self.system_now_playing.resume_twir_paused();
+            }
+        }
     }
 
     pub(crate) fn probe_youtube_cookies_action(&mut self, cx: &mut Context<Self>) {

@@ -223,6 +223,8 @@ pub async fn run_h264_video_pipeline(
                 yuv420_to_letterboxed_bgra(&decoded, &mut bgra_buf, VIDEO_WIDTH, VIDEO_HEIGHT);
 
                 if ui_enabled
+                    && !is_stopped(&clock, &video_cancelled)
+                    && render_ui_video.load(Ordering::Relaxed)
                     && let Some(img) =
                         RgbaImage::from_raw(VIDEO_WIDTH, VIDEO_HEIGHT, bgra_buf.clone())
                 {
@@ -233,6 +235,9 @@ pub async fn run_h264_video_pipeline(
 
                 broadcast_overlay_jpeg(&bgra_buf, &mut rgb_buf, &overlay_frame_tx, &latest_jpeg_tx);
             }
+        }
+        if !render_ui_video.load(Ordering::Relaxed) || is_stopped(&clock, &video_cancelled) {
+            let _ = video_frame_tx.send(None);
         }
         Ok(())
     })

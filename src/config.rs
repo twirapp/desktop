@@ -225,6 +225,14 @@ pub struct AppConfig {
     /// Read local OS media sessions (MPRIS / SMTC / MediaRemote) for Discord RPC & overlay.
     #[serde(default = "default_true")]
     pub system_now_playing_enabled: bool,
+    /// Automatically pause active external OS media players (Spotify, Yandex Music, browsers)
+    /// when Twir Song Requests starts or resumes playback.
+    #[serde(default)]
+    pub pause_external_media_on_play: bool,
+    /// Automatically resume external OS media players paused by Twir when playback is paused
+    /// or the Song Requests queue finishes.
+    #[serde(default)]
+    pub resume_external_media_on_pause: bool,
     /// Quick volume preset for gaming (`0..=100`).
     #[serde(default = "default_volume_preset_game")]
     pub volume_preset_game: u8,
@@ -297,6 +305,8 @@ impl Default for AppConfig {
             obs_ws_url: default_obs_ws_url(),
             obs_ws_password: String::new(),
             system_now_playing_enabled: true,
+            pause_external_media_on_play: false,
+            resume_external_media_on_pause: false,
             volume_preset_game: default_volume_preset_game(),
             volume_preset_chat: default_volume_preset_chat(),
             brb_default_minutes: default_brb_minutes(),
@@ -319,6 +329,13 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns `true` when any feature requires monitoring external OS media players.
+    pub const fn needs_system_media_listener(&self) -> bool {
+        self.system_now_playing_enabled
+            || self.pause_external_media_on_play
+            || self.resume_external_media_on_pause
+    }
+
     /// Returns the build-time or runtime-env Discord Application ID (not user-editable).
     pub fn resolved_discord_app_id(&self) -> String {
         env_or_compiled("TWIR_DISCORD_APP_ID", COMPILED_DISCORD_APP_ID).unwrap_or_default()

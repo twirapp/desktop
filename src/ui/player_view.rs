@@ -17,7 +17,7 @@ use super::components::{
 use super::lyrics_view::LyricsLoadState;
 use super::quick_actions_popup::render_quick_action_tile;
 use super::theme::{self, RADIUS_LG, RADIUS_MD, RADIUS_SM};
-use super::{SongRequestsSubTab, TwirDesktopApp};
+use super::{DeviceDropdownHost, SongRequestsSubTab, TwirDesktopApp};
 use crate::config::QuickActionKind;
 
 #[derive(Clone)]
@@ -404,7 +404,11 @@ impl TwirDesktopApp {
                             ))
                             .child(if video_active { "Video" } else { "Audio" }),
                     )
-                    .child(self.render_device_dropdown(output_device_label, cx)),
+                    .child(self.render_device_dropdown(
+                        DeviceDropdownHost::Stage,
+                        output_device_label,
+                        cx,
+                    )),
             );
 
         let track_meta = div()
@@ -508,7 +512,8 @@ impl TwirDesktopApp {
                     }))
                     .children(status_pill)
                     .child(track_meta)
-                    .child(self.render_mini_lyrics_block(cx)),
+                    .child(self.render_mini_lyrics_block(cx))
+                    .children(self.render_external_media_card(cx)),
             )
             .child(
                 div()
@@ -1271,17 +1276,194 @@ impl TwirDesktopApp {
         container
     }
 
+    /// Compact live card for an external OS media player (Spotify, Yandex Music, browser, etc.)
+    /// when it is actively playing or auto-paused by Twir Song Requests.
+    fn render_external_media_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.config.needs_system_media_listener() {
+            return None;
+        }
+        let track = self.system_media_track.as_ref()?;
+        if !track.is_playing && !track.paused_by_twir {
+            return None;
+        }
+
+        let track_line = if track.artist.trim().is_empty() {
+            track.title.clone()
+        } else {
+            format!("{} — {}", track.artist, track.title)
+        };
+        let status_label = if track.is_playing {
+            "Playing"
+        } else {
+            "Paused by Twir"
+        };
+        let dot_color = if track.is_playing {
+            theme::status_success_text()
+        } else {
+            theme::primary_soft_text()
+        };
+        let border_color = if track.paused_by_twir {
+            theme::primary().opacity(0.28)
+        } else {
+            theme::border_hairline()
+        };
+        let time_label = match (track.position_secs, track.duration_secs) {
+            (Some(pos), Some(dur)) if dur > 0 => Some(format!(
+                "{} / {}",
+                format_secs(pos as i64),
+                format_secs(dur as i64)
+            )),
+            _ => None,
+        };
+        let progress_ratio = match (track.position_secs, track.duration_secs) {
+            (Some(pos), Some(dur)) if dur > 0 => Some((pos as f32 / dur as f32).clamp(0.0, 1.0)),
+            _ => None,
+        };
+
+        let player_id = track.player_id.clone();
+        let currently_playing = track.is_playing;
+        let toggle_tip = if currently_playing {
+            format!("Pause {}", track.source_app)
+        } else {
+            format!("Resume {}", track.source_app)
+        };
+        let toggle_icon = if currently_playing { "pause" } else { "play" };
+
+        Some(
+            div()
+                .w_full()
+                .rounded(RADIUS_MD)
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(border_color)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::ink_secondary())
+                                                .truncate()
+                                                .child(track.source_app.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(if track.paused_by_twir {
+                                                    theme::primary_soft_text()
+                                                } else {
+                                                    theme::ink_muted()
+                                                })
+                                                .flex_shrink_0()
+                                                .child(format!("· {status_label}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::ink_primary())
+                                        .truncate()
+                                        .child(track_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .children(time_label.map(|t| {
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::ink_muted())
+                                        .child(t)
+                                }))
+                                .child(icon_btn_tip(
+                                    "stage-ext-media-toggle",
+                                    toggle_icon,
+                                    24.,
+                                    12.,
+                                    track.paused_by_twir,
+                                    toggle_tip,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_external_media_player(
+                                            player_id.clone(),
+                                            currently_playing,
+                                            cx,
+                                        );
+                                    }),
+                                )),
+                        ),
+                )
+                .children(progress_ratio.map(|ratio| {
+                    div().w_full().h(px(2.)).bg(theme::bg_muted()).child(
+                        div().h_full().w(relative(ratio)).bg(if currently_playing {
+                            theme::status_success_text().opacity(0.85)
+                        } else {
+                            theme::primary().opacity(0.75)
+                        }),
+                    )
+                })),
+        )
+    }
+
     pub(crate) fn render_device_dropdown(
         &self,
+        host: DeviceDropdownHost,
         output_device_label: String,
         cx: &mut Context<Self>,
     ) -> Div {
-        let open = self.device_dropdown_open;
+        let open = self.open_device_dropdown == Some(host);
         let selected = self.config.audio_output_device.as_deref();
+        let (trigger_id, scroll_id, default_id, item_prefix, refresh_id) = match host {
+            DeviceDropdownHost::Stage => (
+                "stage-device-dropdown",
+                "stage-audio-device-menu-scroll",
+                "stage-audio-dev-default",
+                "stage-audio-dev-item",
+                "stage-dropdown-refresh-devices",
+            ),
+            DeviceDropdownHost::SettingsModal => (
+                "settings-device-dropdown",
+                "settings-audio-device-menu-scroll",
+                "settings-audio-dev-default",
+                "settings-audio-dev-item",
+                "settings-dropdown-refresh-devices",
+            ),
+        };
 
         let dropdown_menu = open.then(|| {
             let mut items = div()
-                .id("audio-device-menu-scroll")
+                .id(scroll_id)
                 .max_h(px(260.))
                 .flex()
                 .flex_col()
@@ -1292,7 +1474,7 @@ impl TwirDesktopApp {
             let is_default = selected.is_none();
             items = items.child(
                 div()
-                    .id("audio-dev-default")
+                    .id(default_id)
                     .w_full()
                     .px_2p5()
                     .py_1p5()
@@ -1337,7 +1519,7 @@ impl TwirDesktopApp {
                 let chosen = dev_name.clone();
                 items = items.child(
                     div()
-                        .id(("audio-dev-item", idx))
+                        .id((item_prefix, idx))
                         .w_full()
                         .px_2p5()
                         .py_1p5()
@@ -1386,9 +1568,11 @@ impl TwirDesktopApp {
                         .shadow(theme::media_shadow())
                         .flex()
                         .flex_col()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.device_dropdown_open = false;
-                            cx.notify();
+                        .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                            if this.open_device_dropdown == Some(host) {
+                                this.open_device_dropdown = None;
+                                cx.notify();
+                            }
                         }))
                         .child(
                             div()
@@ -1407,7 +1591,7 @@ impl TwirDesktopApp {
                                         .child("Audio Output Device"),
                                 )
                                 .child(icon_btn(
-                                    "dropdown-refresh-devices",
+                                    refresh_id,
                                     "refresh-cw",
                                     24.,
                                     12.,
@@ -1427,7 +1611,7 @@ impl TwirDesktopApp {
             .relative()
             .child(
                 div()
-                    .id("stage-device-dropdown")
+                    .id(trigger_id)
                     .h(px(26.))
                     .max_w(px(140.))
                     .px_2()
@@ -1444,8 +1628,8 @@ impl TwirDesktopApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_device_dropdown(cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_device_dropdown(host, cx);
                     }))
                     .child(lucide("headphones", 12., theme::ink_secondary()))
                     .child(

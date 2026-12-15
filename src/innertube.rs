@@ -24,10 +24,13 @@ pub const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) Ap
     (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 pub const IOS_PRODUCER_UA: &str =
     "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+pub const TV_SAMSUNG_UA: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 \
+    (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 pub const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(24 * 3600);
+const TV_SAMSUNG_VERSION: &str = "5.20260707";
 const WEB_REMIX_VERSION: &str = "1.20260707.12.00";
 const VISIONOS_VERSION: &str = "1.02";
 const IOS_PRODUCER_VERSION: &str = "0.147.945";
@@ -149,10 +152,59 @@ impl InnerTubeResolver {
             cookie_candidates.insert(0, fav);
         }
 
-        let mut last_err: Option<anyhow::Error> = None;
+        // 1. Fast anonymous VISIONOS path (~250 ms, zero JS solving, no GVS PO-token 30s cutoff).
+        let mut last_err = match self
+            .resolve_visionos(video_id, need_video, max_video_height)
+            .await
+        {
+            Ok(track) => return Ok(track),
+            Err(err) => {
+                tracing::debug!(video_id = %video_id, error = %err, "VISIONOS resolve failed");
+                let is_bot_check = err
+                    .downcast_ref::<InnerTubeRefusal>()
+                    .is_some_and(|r| r.status == "LOGIN_REQUIRED");
+                if !is_bot_check {
+                    // Anonymous TVHTML5 fallback (matches yt-dlp `_DEFAULT_CLIENTS`).
+                    if let Ok(track) = self
+                        .resolve_tv_samsung(video_id, need_video, max_video_height, None)
+                        .await
+                    {
+                        return Ok(track);
+                    }
+                    // Made-for-Kids videos refuse VISIONOS; try IOS_PRODUCER once.
+                    if let Ok(track) = self.resolve_ios_producer(video_id).await {
+                        return Ok(track);
+                    }
+                }
+                err
+            }
+        };
 
-        // 1. Try every authenticated native cookie profile for the selected source (e.g. all
-        //    Zen/Firefox/Chromium profiles or saved cookies.txt) — works on VPN/bot-checked IPs.
+        // 2. Signed-in TVHTML5: supports cookies on VPN/bot-checked IPs and does NOT enforce GVS
+        //    PO tokens on non-Premium accounts (avoids the 30s / ~655 KB HTTP 403 cutoff).
+        for jar in &cookie_candidates {
+            match self
+                .resolve_tv_samsung(video_id, need_video, max_video_height, Some(jar))
+                .await
+            {
+                Ok(track) => {
+                    *self.preferred_cookie_profile.lock().await = Some(jar.source_label.clone());
+                    return Ok(track);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        video_id = %video_id,
+                        profile = %jar.source_label,
+                        error = %format!("{err:#}"),
+                        "TVHTML5 signed-in resolve failed"
+                    );
+                    last_err = err;
+                }
+            }
+        }
+
+        // 3. Last-resort signed-in WEB_REMIX fallback (works for YouTube Premium accounts when
+        //    VISIONOS and TVHTML5 refuse a track).
         for jar in &cookie_candidates {
             match self
                 .resolve_web_remix(video_id, need_video, max_video_height, jar)
@@ -169,38 +221,15 @@ impl InnerTubeResolver {
                         error = %format!("{err:#}"),
                         "WEB_REMIX resolve failed"
                     );
-                    last_err = Some(err);
+                    last_err = err;
                 }
             }
         }
 
-        // 2. Fast anonymous VISIONOS path (~250 ms, no cookies or JS solving needed on clean IPs).
-        match self
-            .resolve_visionos(video_id, need_video, max_video_height)
-            .await
-        {
-            Ok(track) => return Ok(track),
-            Err(err) => {
-                tracing::debug!(video_id = %video_id, error = %err, "VISIONOS resolve failed");
-                let is_bot_check = err
-                    .downcast_ref::<InnerTubeRefusal>()
-                    .is_some_and(|r| r.status == "LOGIN_REQUIRED");
-                if !is_bot_check {
-                    // Made-for-Kids videos refuse VISIONOS; try IOS_PRODUCER once.
-                    if let Ok(track) = self.resolve_ios_producer(video_id).await {
-                        return Ok(track);
-                    }
-                }
-                if last_err.is_none() {
-                    last_err = Some(err);
-                }
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to resolve YouTube stream")))
+        Err(last_err)
     }
 
-    /// Probes whether a specific native cookie jar can resolve a YouTube video via `WEB_REMIX`.
+    /// Probes whether a specific native cookie jar can resolve a YouTube video via `TVHTML5`.
     pub async fn probe_native_jar(&self, jar: &YouTubeCookies) -> Result<()> {
         if !jar.is_authenticated() {
             bail!(
@@ -208,11 +237,25 @@ impl InnerTubeResolver {
                 jar.source_label
             );
         }
-        let track = self
-            .resolve_web_remix("dQw4w9WgXcQ", false, 360, jar)
-            .await?;
-        // Verify the resolved URL accepts a 1 KB byte range (catches stale/rate-limited cookies).
-        let probe_url = append_range_param(&track.audio.url, 0, 1023);
+        let track = match self
+            .resolve_tv_samsung("dQw4w9WgXcQ", false, 360, Some(jar))
+            .await
+        {
+            Ok(track) => track,
+            Err(_) => {
+                self.resolve_web_remix("dQw4w9WgXcQ", false, 360, jar)
+                    .await?
+            }
+        };
+        // Verify the resolved URL accepts a byte range past the ~640 KB GVS PO-token wall
+        // (catches stale, rate-limited, or non-Premium WEB_REMIX cookies immediately).
+        let probe_start = track
+            .audio
+            .content_length
+            .filter(|&len| len > 700_000)
+            .map_or(0, |_| 660_000);
+        let probe_end = probe_start + 1023;
+        let probe_url = append_range_param(&track.audio.url, probe_start, probe_end);
         let mut req = self
             .http
             .get(&probe_url)
@@ -388,6 +431,190 @@ impl InnerTubeResolver {
             audio,
             video: None,
             source: "InnerTube iOS Producer",
+        })
+    }
+
+    /// Resolves via `TVHTML5` (`tv_samsung`, client 7), optionally signed in with browser cookies.
+    /// Does not require GVS PO tokens for free or Premium accounts, preventing mid-track 403 drops
+    /// past ~30 seconds (~655 KB).
+    async fn resolve_tv_samsung(
+        &self,
+        video_id: &str,
+        need_video: bool,
+        max_video_height: u32,
+        jar: Option<&YouTubeCookies>,
+    ) -> Result<ResolvedTrack> {
+        let origin = "https://www.youtube.com";
+        let (cookie_header, auth) = match jar {
+            Some(j) => {
+                let auth = j
+                    .sapisidhash(origin)
+                    .context("cookies missing SAPISID for signed-in TVHTML5")?;
+                (Some(j.cookie_header()), Some(auth))
+            }
+            None => (None, None),
+        };
+        let player = self.ejs.prepared_player().await?;
+        let vd = if jar.is_none() {
+            self.visitor_data().await
+        } else {
+            String::new()
+        };
+
+        let mut client_ctx = json!({
+            "clientName": "TVHTML5",
+            "clientVersion": TV_SAMSUNG_VERSION,
+            "deviceMake": "Samsung",
+            "deviceModel": "UKS9800",
+            "userAgent": TV_SAMSUNG_UA,
+            "osName": "Tizen",
+            "osVersion": "2.4.0",
+            "hl": "en",
+            "gl": "US",
+        });
+        if !vd.is_empty()
+            && let Some(obj) = client_ctx.as_object_mut()
+        {
+            obj.insert("visitorData".to_owned(), json!(vd));
+        }
+
+        let body = json!({
+            "context": {
+                "client": client_ctx,
+            },
+            "videoId": video_id,
+            "playbackContext": {
+                "contentPlaybackContext": {
+                    "signatureTimestamp": player.sts,
+                }
+            },
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+
+        let mut req = self
+            .http
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", TV_SAMSUNG_UA)
+            .header("X-YouTube-Client-Name", "7")
+            .header("X-YouTube-Client-Version", TV_SAMSUNG_VERSION)
+            .header("Origin", origin)
+            .header("X-Origin", origin)
+            .header("Referer", "https://www.youtube.com/tv")
+            .timeout(Duration::from_secs(10))
+            .json(&body);
+        if !vd.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &vd);
+        }
+        if let (Some(cookie), Some(auth_val)) = (&cookie_header, &auth) {
+            req = req
+                .header("X-Goog-AuthUser", "0")
+                .header("Cookie", cookie)
+                .header("Authorization", auth_val);
+        }
+
+        let resp: Value = req
+            .send()
+            .await
+            .context("InnerTube TVHTML5 request")?
+            .error_for_status()
+            .context("InnerTube TVHTML5 HTTP status")?
+            .json()
+            .await
+            .context("parse InnerTube TVHTML5 JSON")?;
+
+        check_playability(&resp)?;
+
+        let adaptive = resp["streamingData"]["adaptiveFormats"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let muxed = resp["streamingData"]["formats"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+
+        let audio_fmt = select_best_audio_format(adaptive, muxed)
+            .context("no audio stream in TVHTML5 response")?;
+        let video_fmt = if need_video {
+            select_best_h264_video_format(adaptive, max_video_height)
+        } else {
+            None
+        };
+
+        let audio_raw = extract_raw_format_url(audio_fmt)?;
+        let video_raw = video_fmt.and_then(|f| extract_raw_format_url(f).ok());
+
+        let mut n_set = HashSet::new();
+        let mut sig_set = HashSet::new();
+        for raw in std::iter::once(&audio_raw).chain(video_raw.iter()) {
+            if let Some(n) = extract_query_param(&raw.base_url, "n") {
+                n_set.insert(n);
+            }
+            if let Some((sig, _)) = &raw.cipher {
+                sig_set.insert(sig.clone());
+            }
+        }
+
+        let solved = if n_set.is_empty() && sig_set.is_empty() {
+            Default::default()
+        } else {
+            self.ejs
+                .solve(
+                    &player,
+                    n_set.into_iter().collect(),
+                    sig_set.into_iter().collect(),
+                )
+                .await?
+        };
+
+        let audio_url = apply_solved_challenges(&audio_raw, &solved.n, &solved.sig)?;
+        let audio = ResolvedAudio {
+            url: audio_url,
+            content_length: parse_u64_field(&audio_fmt["contentLength"]),
+            loudness_db: extract_loudness_db(&resp, audio_fmt),
+            kind: classify_audio_format(audio_fmt),
+            user_agent: TV_SAMSUNG_UA.to_owned(),
+            cookie_header: cookie_header.clone(),
+        };
+
+        let video = match (video_fmt, video_raw) {
+            (Some(vfmt), Some(vraw)) => {
+                if let (Ok(vurl), Some(meta)) = (
+                    apply_solved_challenges(&vraw, &solved.n, &solved.sig),
+                    extract_video_metadata(vfmt),
+                ) {
+                    Some(ResolvedVideo {
+                        url: vurl,
+                        init_end: meta.init_end,
+                        index_range: meta.index_range,
+                        user_agent: TV_SAMSUNG_UA.to_owned(),
+                        cookie_header,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let source = if jar.is_some() {
+            "InnerTube TV (signed-in)"
+        } else {
+            "InnerTube TV"
+        };
+        tracing::info!(
+            video_id = %video_id,
+            source = source,
+            cookies = jar.map(|j| j.source_label.as_str()).unwrap_or("none"),
+            audio_kind = ?audio.kind,
+            has_video = video.is_some(),
+            "resolved YouTube track natively via TVHTML5"
+        );
+        Ok(ResolvedTrack {
+            audio,
+            video,
+            source,
         })
     }
 

@@ -17,7 +17,7 @@ use super::components::{
 };
 use super::discord_view::{overlay_url_row, render_youtube_cookies_guide};
 use super::theme::{self, RADIUS_LG, RADIUS_MD, RADIUS_SM};
-use super::{NavTab, TwirDesktopApp};
+use super::{DeviceDropdownHost, NavTab, TwirDesktopApp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
@@ -128,6 +128,16 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
     SearchEntry {
         title: "Volume Presets (Game / Chat)",
         subtitle: "Configure one-click volume levels",
+        category: SettingsCategory::AudioDucking,
+    },
+    SearchEntry {
+        title: "Pause External Player on Play",
+        subtitle: "Auto-pause Spotify, Yandex Music, or browsers when Twir starts playing",
+        category: SettingsCategory::AudioDucking,
+    },
+    SearchEntry {
+        title: "Resume External Player on Pause",
+        subtitle: "Auto-resume the player Twir paused when playback pauses or ends",
         category: SettingsCategory::AudioDucking,
     },
     SearchEntry {
@@ -774,6 +784,8 @@ impl TwirDesktopApp {
             .unwrap_or_else(|| "System Default".to_owned());
         let preset_game = self.config.volume_preset_game;
         let preset_chat = self.config.volume_preset_chat;
+        let pause_ext_on_play = self.config.pause_external_media_on_play;
+        let resume_ext_on_pause = self.config.resume_external_media_on_pause;
 
         div()
             .flex()
@@ -786,7 +798,7 @@ impl TwirDesktopApp {
             .child(setting_row(
                 "Output device",
                 "Route music separately from game or browser audio.",
-                self.render_device_dropdown(output_label, cx)
+                self.render_device_dropdown(DeviceDropdownHost::SettingsModal, output_label, cx)
                     .into_any_element(),
                 false,
             ))
@@ -940,6 +952,32 @@ impl TwirDesktopApp {
                         }),
                     ))
                     .into_any_element(),
+                false,
+            ))
+            .child(setting_row(
+                "Pause external player on play",
+                "Automatically pause Spotify, Yandex Music, browsers, or other OS players when Twir playback starts or resumes.",
+                toggle_switch(
+                    "modal-ext-media-pause-on-play",
+                    pause_ext_on_play,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_pause_external_media_on_play(!pause_ext_on_play, cx);
+                    }),
+                )
+                .into_any_element(),
+                false,
+            ))
+            .child(setting_row(
+                "Resume external player on pause",
+                "Automatically resume the external player Twir paused when you pause or finish the queue.",
+                toggle_switch(
+                    "modal-ext-media-resume-on-pause",
+                    resume_ext_on_pause,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_resume_external_media_on_pause(!resume_ext_on_pause, cx);
+                    }),
+                )
+                .into_any_element(),
                 true,
             ))
             .children(
