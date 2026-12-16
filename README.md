@@ -40,7 +40,7 @@ Verify every download against [`SHA256SUMS`](https://github.com/twirapp/desktop/
 
 ### Song Requests playback
 
-The now-playing stage, viewer queue, global controls, and the persistent player dock — all native.
+The pinned Broadcast Stage with 16:9 artwork/video, adaptive cover tint, synced mini-lyrics, customizable Quick Controls, viewer queue with drag-and-drop reorder, and the persistent player dock — all native.
 
 [![Song Requests playback](.github/assets/screenshots/player.png)](.github/assets/screenshots/player.png)
 
@@ -56,32 +56,39 @@ A native queue that keeps the stream alive when viewer requests run dry. Add You
 
 [![Fallback playlist](.github/assets/screenshots/playlist.png)](.github/assets/screenshots/playlist.png)
 
-### Song Requests settings
+### Song Requests rules
 
-The full Twir Song Requests settings — limits, permissions, deny lists, chat messages, and OBS overlay — synced through `GET/PUT /api/v1/song-requests/settings`.
+The full Twir Song Requests rules — limits, permissions, deny lists, chat messages, and OBS overlay — autosaved through `GET/PUT /api/v1/song-requests/settings`.
 
-[![Song Requests settings](.github/assets/screenshots/settings.png)](.github/assets/screenshots/settings.png)
+[![Song Requests rules](.github/assets/screenshots/settings.png)](.github/assets/screenshots/settings.png)
 
-### Global hotkeys
+### Unified settings & global hotkeys
 
-Control playback from anywhere. Bind media keys or any `Ctrl`/`Shift`/`Alt`/`Super` combination per action.
+Searchable settings modal with instant autosave across YouTube cookies, audio & microphone auto-ducking, Quick Actions, global hotkeys, OBS/Discord, and updates.
 
 [![Global hotkeys](.github/assets/screenshots/hotkeys.png)](.github/assets/screenshots/hotkeys.png)
+
+### Stream & OBS controls
+
+One-click stream toggles, volume presets, Be Right Back (BRB) overlay countdown, floating Mini-Player, and a direct OBS WebSocket v5 bridge.
+
+[![Stream & OBS controls](.github/assets/screenshots/stream.png)](.github/assets/screenshots/stream.png)
 
 ## Features
 
 | Feature | What it does |
 | --- | --- |
-| 🎵 **Native Song Requests player** | Plays YouTube requests and the fallback playlist through `yt-dlp` → `FFmpeg` → `rodio`/`Symphonia`. No iframe, no browser engine, no echo. |
-| 🎤 **Cinema Lyrics** | Live synced lyrics from LRCLIB with ambient artwork, offset nudging, a fullscreen cinema mode, and a slide-out queue drawer. |
-| 🖥️ **OBS overlays** | Three transparent Browser Source modes served from `127.0.0.1:47291`: video + track card, frameless video, and synced lyrics. Audio always stays in the desktop app, so OBS never echoes. |
-| ⌨️ **Global hotkeys** | Play/pause, skip, volume, mute, and toggle requests from any app — media keys or custom chords. |
-| 🟣 **Discord Rich Presence** | Local Discord IPC with `Listening` activity, cover art, live progress, and a track link. Works with desktop playback, the web dashboard, the OBS overlay, and Twir Now Playing (Spotify, Last.fm, VK, Trula). |
-| 📥 **Fallback playlist** | An automatic YouTube queue with shuffle, search, import, and per-track controls when the viewer queue is empty. |
-| ⚙️ **Full Song Requests editor** | Every switch, limit, deny list, and chat translation from the Twir dashboard, synced in both directions. |
+| 🎵 **Native Song Requests player** | Plays YouTube requests and the fallback playlist natively in Rust (InnerTube + QuickJS signature solver → Symphonia/Opus/rodio + OpenH264). Zero `yt-dlp`, zero `FFmpeg`, no iframe, no browser engine, no echo. |
+| 🎤 **Cinema Lyrics & mini-lyrics** | Live synced lyrics from LRCLIB with ambient artwork, inline 3-line mini-lyrics, offset nudging, fullscreen cinema mode, and a slide-out queue drawer. |
+| 🎙️ **Audio routing, loudness & auto-ducking** | Pick any audio output device or virtual cable, normalize tracks to `-14 LUFS`, smoothly duck music while speaking into your microphone, and auto-pause/resume external media players (Spotify, browsers, etc.). |
+| 🖥️ **OBS overlays & WebSocket v5** | Three transparent Browser Source modes served from `127.0.0.1:47291` (video + card, frameless video, synced lyrics) plus direct OBS WebSocket v5 scene & audio controls. Audio always stays in the desktop app, so OBS never echoes. |
+| ⌨️ **Global hotkeys & Quick Controls** | Play/pause, skip, volume, mute, and toggle requests from any app — media keys or custom chords — alongside customizable Quick Controls and a pop-out Mini-Player. |
+| 🟣 **Discord Rich Presence** | Local Discord IPC with `Listening` activity, cover art, live progress, and a track link. Works with desktop playback, system media (MPRIS / SMTC), and Twir Now Playing. |
+| 📥 **Fallback playlist** | An automatic YouTube queue with shuffle, search, import, drag-and-drop reorder, and per-track controls when the viewer queue is empty. |
+| ⚙️ **Full Song Requests editor** | Every switch, limit, deny list, and chat translation from the Twir dashboard, autosaved in both directions. |
 | 🔐 **Twir OAuth 2.0 (PKCE S256)** | Public native client sign-in through the system browser and a loopback `127.0.0.1` callback, with atomic refresh-token rotation. |
-| 🍪 **YouTube cookies support** | Import a `cookies.txt`, paste a `Cookie:` header, or use cookies from your browser to fix bot-check and age-restricted playback errors. |
-| 🚀 **Velopack auto-updates** | Delta updates pulled straight from GitHub Releases — Windows, macOS, and Linux. |
+| 🍪 **Native browser cookies support** | Reads signed-in YouTube cookies directly from Firefox, Zen, Chrome, Brave, Edge, or Helium via OS keyring, or from an imported `cookies.txt` / `Cookie:` header. |
+| 🚀 **Velopack auto-updates** | Delta updates pulled straight from GitHub Releases — Windows, macOS, and Linux — with multi-version "What's New" notes and system tray support. |
 
 ### Why native?
 
@@ -92,8 +99,7 @@ Twir Desktop is built with [GPUI](https://www.gpui.rs/), the GPU-accelerated Rus
 ### Prerequisites
 
 - **Rust 1.100.1** — pinned by [`rust-toolchain.toml`](rust-toolchain.toml)
-- **Runtime media tools** — `yt-dlp` and `ffmpeg` in `PATH` for local playback
-  (release builds bundle both; the Settings screen can also install/update `yt-dlp` for dev builds)
+- **Zero external runtime media binaries** — audio, H.264 video, and YouTube resolution run natively in Rust
 - **Linux build libraries**:
 
   ```bash
@@ -172,15 +178,15 @@ flowchart LR
   end
 
   TWIR["Twir API · twir.app"]
-  YT["YouTube · yt-dlp + FFmpeg"]
+  YT["YouTube · Native InnerTube"]
   LRCLIB["LRCLIB lyrics"]
   DISCORD["Discord"]
-  OBS["OBS Browser Source"]
+  OBS["OBS Studio (Overlay + WS v5)"]
 
   UI <--> API
   API <-->|"OAuth 2.0 PKCE"| TWIR
   UI --> PLAYER
-  PLAYER -->|"audio + video"| YT
+  PLAYER -->|"audio + H.264 video"| YT
   UI -->|"synced lyrics"| LRCLIB
   UI --> OVERLAY
   OVERLAY -->|"HTTP · 127.0.0.1:47291"| OBS
@@ -191,16 +197,19 @@ flowchart LR
 
 | Module | Responsibility |
 | --- | --- |
-| `src/ui` | GPUI screens, components, and the 1:1 Twir Dashboard Beta design tokens |
+| `src/ui` | GPUI screens, Broadcast Stage, Mini-Player, Quick Actions popup, and unified Settings Modal |
 | `src/twir_api.rs` | Typed REST client for `/api/v1/*` with serialized token refresh |
 | `src/oauth.rs` | OAuth 2.0 PKCE (S256), loopback callback, refresh-token rotation |
-| `src/player.rs` | `yt-dlp` process streaming, FFmpeg video, buffered PCM audio, prefetch cache, output devices |
-| `src/overlay_server.rs` | Loopback MJPEG stream, overlay HTML, `state.json`, and SSE updates |
+| `src/player.rs` | Native audio/video player, buffered PCM audio, loudness normalization, prefetch cache, output devices |
+| `src/innertube.rs`, `src/ejs.rs`, `src/stream.rs`, `src/video.rs` | Native YouTube InnerTube resolver, QuickJS signature cipher solver, HTTP range reader, OpenH264 decoder |
+| `src/cookies.rs` | Native browser cookie extraction (Firefox/Zen SQLite + Chromium OS keyring) and `cookies.txt` import |
+| `src/ducking.rs`, `src/system_media.rs` | Microphone auto-ducking and OS media controls / external player auto-pause (MPRIS / SMTC) |
+| `src/obs_ws.rs`, `src/overlay_server.rs` | OBS WebSocket v5 bridge and loopback MJPEG/SSE overlay server |
 | `src/lyrics.rs` | LRCLIB search, synced-line parsing, and caching |
 | `src/discord_rpc.rs` | Discord Rich Presence over local IPC |
-| `src/hotkeys.rs` | Global hotkey registration and validation |
+| `src/hotkeys.rs`, `src/tray.rs` | Global hotkey registration and cross-platform system tray |
 | `src/updater.rs` | Velopack bootstrap, update checks, and delta updates |
-| `src/config.rs` | Atomic config and OAuth token storage |
+| `src/config.rs`, `src/history.rs` | Atomic config, OAuth token, and track history storage |
 
 ### OBS overlay URLs
 
@@ -240,7 +249,7 @@ dotnet tool install --global vpk --version 1.3.39-g8d2844f
 
 ## Credits
 
-Built with [GPUI](https://www.gpui.rs/). Playback by [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/), and [rodio](https://github.com/RustAudio/rodio). Lyrics from [LRCLIB](https://lrclib.net/). Updates by [Velopack](https://velopack.io/).
+Built with [GPUI](https://www.gpui.rs/). Native media playback by [Symphonia](https://github.com/pdeljanov/Symphonia), [rodio](https://github.com/RustAudio/rodio), and [OpenH264](https://www.openh264.org/). Lyrics from [LRCLIB](https://lrclib.net/). Updates by [Velopack](https://velopack.io/).
 
 <p align="center">
   <sub>Made for the <a href="https://twir.app">Twir</a> community · <a href="https://github.com/twirapp/desktop">github.com/twirapp/desktop</a></sub>
