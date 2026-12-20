@@ -246,7 +246,6 @@ impl TwirDesktopApp {
             SongRequestsSubTab::Playlist => div()
                 .flex_1()
                 .min_h_0()
-                .p_4()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -1740,6 +1739,7 @@ impl TwirDesktopApp {
         let mut row = div()
             .id(("queue-row", idx))
             .w_full()
+            .flex_shrink_0()
             .px_4()
             .py_3()
             .bg(if is_current {
@@ -2281,6 +2281,7 @@ impl TwirDesktopApp {
 
                 let mut row = div()
                     .w_full()
+                    .flex_shrink_0()
                     .px_4()
                     .py_3()
                     .hover(|s| s.bg(theme::bg_hover()))

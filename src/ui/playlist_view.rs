@@ -54,6 +54,7 @@ impl TwirDesktopApp {
         if !self.fallback_playlist_supported {
             return div()
                 .flex_1()
+                .p_4()
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -100,6 +101,7 @@ impl TwirDesktopApp {
         let Some(view) = &self.fallback_playlist else {
             return div()
                 .flex_1()
+                .m_4()
                 .rounded(RADIUS_LG)
                 .bg(theme::bg_card())
                 .flex()
@@ -139,11 +141,11 @@ impl TwirDesktopApp {
 
         let search_results_block = (!self.fallback_playlist_search_results.is_empty()).then(|| {
             let mut list = div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .rounded(RADIUS_MD)
-                .bg(theme::bg_canvas())
-                .overflow_hidden();
+                .bg(theme::bg_canvas());
 
             let count = self.fallback_playlist_search_results.len();
             for (idx, track) in self.fallback_playlist_search_results.iter().enumerate() {
@@ -160,6 +162,7 @@ impl TwirDesktopApp {
             list
         });
 
+        let has_pagination = page_count > 1;
         let tracks_body: AnyElement = if view.items.is_empty() {
             beta_empty_state(
                 "list-music",
@@ -168,21 +171,28 @@ impl TwirDesktopApp {
             )
             .into_any_element()
         } else {
-            let mut rows = div().flex().flex_col();
+            let mut rows = div().w_full().flex_shrink_0().flex().flex_col();
             let count = view.items.len();
             for (idx, item) in view.items.iter().enumerate() {
                 let is_current = active_vid == Some(item.video_id.as_str());
                 let is_last = idx + 1 == count;
                 let global_idx = page * PLAYLIST_PAGE_SIZE + idx + 1;
-                rows = rows.child(
-                    self.render_playlist_item_row(idx, global_idx, item, is_current, is_last, cx),
-                );
+                rows = rows.child(self.render_playlist_item_row(
+                    idx,
+                    global_idx,
+                    item,
+                    is_current,
+                    is_last,
+                    is_last && !has_pagination,
+                    cx,
+                ));
             }
             rows.into_any_element()
         };
 
-        let pagination_footer = (page_count > 1).then(|| {
+        let pagination_footer = has_pagination.then(|| {
             div()
+                .flex_shrink_0()
                 .px_4()
                 .py_2p5()
                 .border_t_1()
@@ -228,143 +238,72 @@ impl TwirDesktopApp {
 
         div()
             .id("fallback-playlist-scroll")
+            .track_scroll(&self.fallback_playlist_scroll)
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_4()
+            .w_full()
             .overflow_y_scroll()
-            // 1. Enable + Shuffle switch cards (exact BetaSwitchCard grid)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(beta_switch_card(
-                        "fallback-enabled",
-                        "Enable fallback playlist",
-                        "Play tracks from this playlist automatically when the viewer queue is empty.",
-                        enabled,
-                        cx.listener(move |this, _, _, cx| {
-                            this.update_fallback_playlist_settings(!enabled, shuffle, cx);
-                        }),
-                    )))
-                    .child(div().flex_1().min_w_0().child(beta_switch_card(
-                        "fallback-shuffle",
-                        "Shuffle playback",
-                        "Pick tracks in repeat-free random order instead of sequentially.",
-                        shuffle,
-                        cx.listener(move |this, _, _, cx| {
-                            this.update_fallback_playlist_settings(enabled, !shuffle, cx);
-                        }),
-                    ))),
-            )
-            // 2. Add / Search card
             .child(
                 div()
                     .w_full()
                     .p_4()
-                    .rounded(RADIUS_LG)
-                    .bg(theme::bg_card())
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_4()
+                    // 1. Enable + Shuffle switch cards (exact BetaSwitchCard grid)
                     .child(
                         div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .gap_3()
+                            .child(div().flex_1().min_w_0().child(beta_switch_card(
+                                "fallback-enabled",
+                                "Enable fallback playlist",
+                                "Play tracks from this playlist automatically when the viewer queue is empty.",
+                                enabled,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.update_fallback_playlist_settings(!enabled, shuffle, cx);
+                                }),
+                            )))
+                            .child(div().flex_1().min_w_0().child(beta_switch_card(
+                                "fallback-shuffle",
+                                "Shuffle playback",
+                                "Pick tracks in repeat-free random order instead of sequentially.",
+                                shuffle,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.update_fallback_playlist_settings(enabled, !shuffle, cx);
+                                }),
+                            ))),
+                    )
+                    // 2. Add / Search card
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .p_4()
+                            .rounded(RADIUS_LG)
+                            .bg(theme::bg_card())
                             .flex()
                             .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::ink_primary())
-                                    .child("Add tracks or import YouTube playlist"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::ink_muted())
-                                    .child("Paste a YouTube video/playlist URL or video ID and click Add, or search YouTube by title."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(beta_input(&self.fallback_add_input)))
-                            .child(action_btn(
-                                "fallback-search-btn",
-                                BtnVariant::Secondary,
-                                Some("search"),
-                                if self.fallback_playlist_searching {
-                                    "Searching..."
-                                } else {
-                                    "Search"
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.search_fallback_playlist_youtube(cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "fallback-add-btn",
-                                BtnVariant::Primary,
-                                Some("plus"),
-                                if self.fallback_playlist_busy {
-                                    "Adding..."
-                                } else {
-                                    "Add"
-                                },
-                                cx.listener(|this, _, window, cx| {
-                                    this.submit_fallback_playlist_add(window, cx);
-                                }),
-                            )),
-                    )
-                    .children(search_results_block),
-            )
-            // 3. Playlist Tracks card
-            .child(
-                div()
-                    .w_full()
-                    .rounded(RADIUS_LG)
-                    .bg(theme::bg_card())
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .px_4()
-                            .pt_3p5()
-                            .pb_3()
-                            .border_b_1()
-                            .border_color(theme::border_hairline())
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
                             .gap_3()
                             .child(
                                 div()
                                     .flex()
-                                    .items_baseline()
-                                    .gap_2()
+                                    .flex_col()
+                                    .gap_0p5()
                                     .child(
                                         div()
-                                            .text_base()
+                                            .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::ink_primary())
-                                            .child("Playlist Tracks"),
+                                            .child("Add tracks or import YouTube playlist"),
                                     )
                                     .child(
                                         div()
-                                            .font_family(theme::mono_font())
                                             .text_xs()
                                             .text_color(theme::ink_muted())
-                                            .child(format!(
-                                                "{total_items} tracks · {}",
-                                                format_duration(total_duration)
-                                            )),
+                                            .child("Paste a YouTube video/playlist URL or video ID and click Add, or search YouTube by title."),
                                     ),
                             )
                             .child(
@@ -372,44 +311,125 @@ impl TwirDesktopApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(180.))
-                                            .child(beta_input(&self.fallback_filter_input)),
-                                    )
-                                    .child(action_btn_sm(
-                                        "fallback-apply-filter",
+                                    .child(div().flex_1().min_w_0().child(beta_input(&self.fallback_add_input)))
+                                    .child(action_btn(
+                                        "fallback-search-btn",
                                         BtnVariant::Secondary,
                                         Some("search"),
-                                        "Filter",
+                                        if self.fallback_playlist_searching {
+                                            "Searching..."
+                                        } else {
+                                            "Search"
+                                        },
                                         cx.listener(|this, _, _, cx| {
-                                            this.fallback_playlist_page = 0;
-                                            this.fetch_fallback_playlist(cx);
+                                            this.search_fallback_playlist_youtube(cx);
                                         }),
                                     ))
-                                    .child(icon_btn(
-                                        "fallback-refresh",
-                                        "refresh-cw",
-                                        28.,
-                                        14.,
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.fetch_fallback_playlist(cx);
-                                        }),
-                                    ))
-                                    .child(action_btn_sm(
-                                        "fallback-clear-all",
-                                        BtnVariant::Secondary,
-                                        Some("trash"),
-                                        "Clear",
-                                        cx.listener(|this, _, _, cx| {
-                                            this.clear_fallback_playlist(cx);
+                                    .child(action_btn(
+                                        "fallback-add-btn",
+                                        BtnVariant::Primary,
+                                        Some("plus"),
+                                        if self.fallback_playlist_busy {
+                                            "Adding..."
+                                        } else {
+                                            "Add"
+                                        },
+                                        cx.listener(|this, _, window, cx| {
+                                            this.submit_fallback_playlist_add(window, cx);
                                         }),
                                     )),
-                            ),
+                            )
+                            .children(search_results_block),
                     )
-                    .child(tracks_body)
-                    .children(pagination_footer),
+                    // 3. Playlist Tracks card
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .rounded(RADIUS_LG)
+                            .bg(theme::bg_card())
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_4()
+                                    .pt_3p5()
+                                    .pb_3()
+                                    .border_b_1()
+                                    .border_color(theme::border_hairline())
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::ink_primary())
+                                                    .child("Playlist Tracks"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::mono_font())
+                                                    .text_xs()
+                                                    .text_color(theme::ink_muted())
+                                                    .child(format!(
+                                                        "{total_items} tracks · {}",
+                                                        format_duration(total_duration)
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(180.))
+                                                    .child(beta_input(&self.fallback_filter_input)),
+                                            )
+                                            .child(action_btn_sm(
+                                                "fallback-apply-filter",
+                                                BtnVariant::Secondary,
+                                                Some("search"),
+                                                "Filter",
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.fallback_playlist_page = 0;
+                                                    this.fetch_fallback_playlist(cx);
+                                                }),
+                                            ))
+                                            .child(icon_btn(
+                                                "fallback-refresh",
+                                                "refresh-cw",
+                                                28.,
+                                                14.,
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.fetch_fallback_playlist(cx);
+                                                }),
+                                            ))
+                                            .child(action_btn_sm(
+                                                "fallback-clear-all",
+                                                BtnVariant::Secondary,
+                                                Some("trash"),
+                                                "Clear",
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.clear_fallback_playlist(cx);
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            .child(tracks_body)
+                            .children(pagination_footer),
+                    ),
             )
             .into_any_element()
     }
@@ -425,6 +445,7 @@ impl TwirDesktopApp {
         let track_clone = track.clone();
         let mut row = div()
             .w_full()
+            .flex_shrink_0()
             .px_3()
             .py_2p5()
             .hover(|s| s.bg(theme::bg_hover()))
@@ -484,6 +505,7 @@ impl TwirDesktopApp {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_playlist_item_row(
         &self,
         local_idx: usize,
@@ -491,6 +513,7 @@ impl TwirDesktopApp {
         item: &FallbackPlaylistItem,
         is_current: bool,
         is_last: bool,
+        round_bottom: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let play_id = item.id;
@@ -502,6 +525,7 @@ impl TwirDesktopApp {
         let mut row = div()
             .id(("fallback-item-row", number))
             .w_full()
+            .flex_shrink_0()
             .px_4()
             .py_3()
             .bg(if is_current {
@@ -535,6 +559,8 @@ impl TwirDesktopApp {
 
         if !is_last {
             row = row.border_b_1().border_color(theme::border_hairline());
+        } else if round_bottom {
+            row = row.rounded_b(RADIUS_LG);
         }
 
         row.child(

@@ -319,6 +319,7 @@ pub struct TwirDesktopApp {
     pub(crate) fallback_playlist_busy: bool,
     pub(crate) fallback_playlist_supported: bool,
     pub(crate) fallback_playlist_page: usize,
+    pub(crate) fallback_playlist_scroll: ScrollHandle,
     pub(crate) fallback_playlist_search_results: Vec<FallbackPlaylistSearchItem>,
     pub(crate) fallback_playlist_searching: bool,
     pub(crate) audio_snapshot: PlayerSnapshot,
@@ -1060,6 +1061,7 @@ impl TwirDesktopApp {
             fallback_playlist_busy: false,
             fallback_playlist_supported: true,
             fallback_playlist_page: 0,
+            fallback_playlist_scroll: ScrollHandle::new(),
             fallback_playlist_search_results: Vec::new(),
             fallback_playlist_searching: false,
             audio_snapshot,
@@ -2448,6 +2450,8 @@ impl TwirDesktopApp {
 
     pub(crate) fn set_fallback_playlist_page(&mut self, page: usize, cx: &mut Context<Self>) {
         self.fallback_playlist_page = page;
+        self.fallback_playlist_scroll
+            .set_offset(point(px(0.), px(0.)));
         self.fetch_fallback_playlist(cx);
     }
 
